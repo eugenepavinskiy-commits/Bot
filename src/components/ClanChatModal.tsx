@@ -23,6 +23,11 @@ import {
 } from 'lucide-react';
 import { soundEngine } from '../utils/soundEngine';
 import { PWAInstallButton } from './PWAInstall';
+import {
+  getTelegramCloudStorage,
+  saveToTelegramCloudServers,
+  loadFromTelegramCloudServers,
+} from '../utils/telegramCloud';
 
 export interface ChatMessageItem {
   id: string;
@@ -392,8 +397,10 @@ export const LiveClanChatDrawer: React.FC<LiveClanChatDrawerProps> = ({
                 </span>
               </div>
               <p className="text-[10px] text-zinc-400 flex items-center gap-1.5">
-                <Users className="w-3 h-3 text-amber-400" />
-                <span>В сети: {Math.max(3, onlineUsers.length + 2)} гладиаторов</span>
+                <Users className="w-3 h-3 text-emerald-400" />
+                <span>
+                  Онлайн сейчас: {Math.max(1, onlineUsers.length)} реальных игроков
+                </span>
               </p>
             </div>
           </div>
@@ -628,12 +635,35 @@ export const CloudSaveModal: React.FC<CloudSaveModalProps> = ({
   const [statusMsg, setStatusMsg] = useState('');
   const [isSyncing, setIsSyncing] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [tgCloudActive, setTgCloudActive] = useState<boolean>(() =>
+    Boolean(getTelegramCloudStorage())
+  );
+  const [tgCloudChunks, setTgCloudChunks] = useState<number>(0);
 
   const handleSyncToCloud = async () => {
     setIsSyncing(true);
     setStatusMsg('');
     soundEngine.playClick();
     try {
+      // 1. Direct save to Telegram's CloudStorage servers (window.Telegram.WebApp.CloudStorage)
+      let parsedHeroObj = {
+        id: playerId,
+        name: heroName,
+        level: heroLevel,
+        rating: heroRating,
+      };
+      try {
+        parsedHeroObj = JSON.parse(heroJson);
+      } catch {
+        // fallback
+      }
+      const tgResult = await saveToTelegramCloudServers(parsedHeroObj, {});
+      if (tgResult.ok) {
+        setTgCloudActive(true);
+        setTgCloudChunks(tgResult.chunksCount);
+      }
+
+      // 2. Also sync multiplayer snapshot & cross-device PIN on game server
       const res = await fetch('/api/cloud/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -652,13 +682,49 @@ export const CloudSaveModal: React.FC<CloudSaveModalProps> = ({
       const data = await res.json();
       if (data.status === 'ok') {
         setTransferCode(data.transferCode);
-        setStatusMsg('✅ Прогресс сохранён в облаке сервера Арены!');
+        setStatusMsg(
+          tgResult.ok
+            ? `✅ Сохранено напрямую на серверах Telegram CloudStorage (${tgResult.chunksCount} блок.) + Сервер Арены!`
+            : '✅ Прогресс синхронизирован с облачным сервером Telegram-бота!'
+        );
         soundEngine.playVictory();
       } else {
         setStatusMsg(`⚠️ ${data.message || 'Ошибка синхронизации'}`);
       }
     } catch {
       setStatusMsg('⚠️ Не удалось связаться с сервером облака.');
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  const handleRestoreFromTelegramNativeCloud = async () => {
+    setIsSyncing(true);
+    setStatusMsg('');
+    soundEngine.playClick();
+    try {
+      const res = await loadFromTelegramCloudServers();
+      if (res.ok && res.payload?.hero) {
+        const raw = JSON.stringify(res.payload.hero);
+        onRestoreHeroJson(raw, res.meta?.playerId);
+        setStatusMsg(
+          `✅ Герой «${res.meta?.name || heroName}» (Ур. ${res.meta?.level || heroLevel}) загружен напрямую с серверов Telegram!`
+        );
+        soundEngine.playVictory();
+        return;
+      }
+      // Fallback: load by Telegram playerId from bot server
+      const apiRes = await fetch(`/api/load/${encodeURIComponent(playerId)}`);
+      const apiData = await apiRes.json();
+      if (apiData.status === 'ok' && apiData.hero_data) {
+        onRestoreHeroJson(apiData.hero_data, playerId);
+        setStatusMsg('✅ Прогресс восстановлен по вашему Telegram ID!');
+        soundEngine.playVictory();
+      } else {
+        setStatusMsg('ℹ️ На серверах Telegram пока нет отдельного снимка — текущий герой уже актуален.');
+      }
+    } catch {
+      setStatusMsg('⚠️ Ошибка чтения с серверов Telegram CloudStorage.');
     } finally {
       setIsSyncing(false);
     }
@@ -754,11 +820,49 @@ export const CloudSaveModal: React.FC<CloudSaveModalProps> = ({
           </button>
         </div>
 
+        {/* Direct Telegram CloudStorage Status Card */}
+        <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/20 p-3.5 space-y-2">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+              <span className="text-xs font-extrabold text-emerald-300">
+                ☁️ Сервера Telegram (CloudStorage API)
+              </span>
+            </div>
+            <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-[10px] font-bold text-emerald-200">
+              {tgCloudActive
+                ? `TG Cloud Активен (${tgCloudChunks || 1} ключ.)`
+                : `ID: ${playerId}`}
+            </span>
+          </div>
+          <p className="text-[11px] text-zinc-300 leading-relaxed">
+            Весь прогресс героя, инвентарь и витрина Тайного Торговца автоматически сохраняются на облачных серверах Telegram с привязкой к вашему аккаунту.
+          </p>
+          <div className="grid grid-cols-2 gap-2 pt-1">
+            <button
+              onClick={handleSyncToCloud}
+              disabled={isSyncing}
+              className="py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-extrabold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+              <span>Сохранить в TG</span>
+            </button>
+            <button
+              onClick={handleRestoreFromTelegramNativeCloud}
+              disabled={isSyncing}
+              className="py-2 px-3 rounded-lg border border-emerald-500/50 bg-emerald-950/60 hover:bg-emerald-900/60 text-emerald-200 text-[11px] font-extrabold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Cloud className="w-3.5 h-3.5" />
+              <span>Загрузить из TG</span>
+            </button>
+          </div>
+        </div>
+
         {/* Cloud Transfer PIN Box */}
         <div className="rounded-xl border border-sky-500/30 bg-sky-950/20 p-3.5 space-y-2.5">
           <div className="flex items-center justify-between">
             <span className="text-xs font-extrabold text-sky-300">
-              ☁️ Ваш Код Переноса Аккаунта:
+              🔑 Резервный Код Переноса Аккаунта:
             </span>
             <button
               onClick={handleSyncToCloud}

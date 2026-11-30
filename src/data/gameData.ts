@@ -1697,17 +1697,11 @@ export interface LeaderboardEntry {
   maxFloor: number;
   gold: number;
   fights: number;
+  isOnline?: boolean;
+  hero_data?: string;
 }
 
-export const MOCK_LEADERBOARD: LeaderboardEntry[] = [
-  { id: 'p1', name: 'Nagibator99', cls: 'berserk', level: 84, rating: 4520, maxFloor: 92, gold: 485000, fights: 612 },
-  { id: 'p2', name: 'JohnWick', cls: 'shadow', level: 79, rating: 3810, maxFloor: 85, gold: 312000, fights: 504 },
-  { id: 'p3', name: 'Paladinus', cls: 'knight', level: 75, rating: 3100, maxFloor: 80, gold: 294000, fights: 438 },
-  { id: 'p4', name: 'Sylvanas', cls: 'ranger', level: 68, rating: 2790, maxFloor: 74, gold: 520000, fights: 389 },
-  { id: 'p5', name: 'ArthasMenethil', cls: 'knight', level: 61, rating: 2450, maxFloor: 66, gold: 185000, fights: 310 },
-  { id: 'p6', name: 'GutsBerserker', cls: 'berserk', level: 55, rating: 2120, maxFloor: 59, gold: 142000, fights: 265 },
-  { id: 'p7', name: 'ShadowFiend', cls: 'shadow', level: 48, rating: 1890, maxFloor: 51, gold: 118000, fights: 214 },
-];
+export const MOCK_LEADERBOARD: LeaderboardEntry[] = [];
 
 export const PREMIUM_PACKS = [
   { id: 'pack_1', gems: 25, stars: 50, bonusGold: 5000, title: 'Горсть Алмазов', badge: 'Старт' },

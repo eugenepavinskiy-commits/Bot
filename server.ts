@@ -58,107 +58,44 @@ export interface StoredPlayer {
   updatedAt: number;
 }
 
-const SEED_PLAYERS: StoredPlayer[] = [
-  {
-    id: 'p1',
-    name: 'Nagibator99',
-    cls: 'berserk',
-    level: 84,
-    rating: 4520,
-    maxFloor: 92,
-    gold: 485000,
-    fights: 612,
-    hero_data: '',
-    updatedAt: Date.now(),
-  },
-  {
-    id: 'p2',
-    name: 'JohnWick',
-    cls: 'shadow',
-    level: 79,
-    rating: 3810,
-    maxFloor: 85,
-    gold: 312000,
-    fights: 504,
-    hero_data: '',
-    updatedAt: Date.now(),
-  },
-  {
-    id: 'p3',
-    name: 'Paladinus',
-    cls: 'knight',
-    level: 75,
-    rating: 3100,
-    maxFloor: 80,
-    gold: 294000,
-    fights: 438,
-    hero_data: '',
-    updatedAt: Date.now(),
-  },
-  {
-    id: 'p4',
-    name: 'Sylvanas',
-    cls: 'ranger',
-    level: 68,
-    rating: 2790,
-    maxFloor: 74,
-    gold: 520000,
-    fights: 389,
-    hero_data: '',
-    updatedAt: Date.now(),
-  },
-  {
-    id: 'p5',
-    name: 'ArthasMenethil',
-    cls: 'knight',
-    level: 61,
-    rating: 2450,
-    maxFloor: 66,
-    gold: 185000,
-    fights: 310,
-    hero_data: '',
-    updatedAt: Date.now(),
-  },
-  {
-    id: 'p6',
-    name: 'GutsBerserker',
-    cls: 'berserk',
-    level: 55,
-    rating: 2120,
-    maxFloor: 59,
-    gold: 142000,
-    fights: 265,
-    hero_data: '',
-    updatedAt: Date.now(),
-  },
-  {
-    id: 'p7',
-    name: 'ShadowFiend',
-    cls: 'shadow',
-    level: 48,
-    rating: 1890,
-    maxFloor: 51,
-    gold: 118000,
-    fights: 214,
-    hero_data: '',
-    updatedAt: Date.now(),
-  },
-];
+const LEGACY_BOT_IDS = new Set(['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7']);
+const LEGACY_BOT_NAMES = new Set([
+  'Nagibator99',
+  'JohnWick',
+  'Paladinus',
+  'Sylvanas',
+  'ArthasMenethil',
+  'GutsBerserker',
+  'ShadowFiend',
+]);
 
 function loadDb(): Record<string, StoredPlayer> {
   try {
     if (fs.existsSync(DB_PATH)) {
       const raw = fs.readFileSync(DB_PATH, 'utf-8');
-      return JSON.parse(raw);
+      const parsed = JSON.parse(raw) as Record<string, StoredPlayer>;
+      const cleaned: Record<string, StoredPlayer> = {};
+      let modified = false;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (LEGACY_BOT_IDS.has(k) || (v && LEGACY_BOT_NAMES.has(v.name))) {
+          modified = true;
+          continue;
+        }
+        cleaned[k] = v;
+      }
+      if (modified) {
+        try {
+          fs.writeFileSync(DB_PATH, JSON.stringify(cleaned, null, 2), 'utf-8');
+        } catch {
+          // ignore
+        }
+      }
+      return cleaned;
     }
   } catch {
-    // Fallback to seed
+    // Fallback to empty real-players DB
   }
-  const initial: Record<string, StoredPlayer> = {};
-  SEED_PLAYERS.forEach((p) => {
-    initial[p.id] = p;
-  });
-  return initial;
+  return {};
 }
 
 function saveDb(db: Record<string, StoredPlayer>) {
@@ -217,11 +154,15 @@ app.post('/api/save', (req, res) => {
   }
 
   const id = String(data.id);
+  const playerName = String(data.name || parsedHero.name || 'Гладиатор');
+  const playerCls = (data.class_id || parsedHero.baseClass || 'knight') as StoredPlayer['cls'];
+  const playerLevel = Number(data.level || parsedHero.level || 1);
+
   playersDb[id] = {
     id,
-    name: String(data.name || parsedHero.name || 'Гладиатор'),
-    cls: (data.class_id || parsedHero.baseClass || 'knight') as StoredPlayer['cls'],
-    level: Number(data.level || parsedHero.level || 1),
+    name: playerName,
+    cls: playerCls,
+    level: playerLevel,
     rating: Number(data.rating || parsedHero.rating || 1000),
     maxFloor: Number(data.max_floor || parsedHero.maxFloor || 1),
     gold: Number(data.gold || parsedHero.gold || 5000),
@@ -231,7 +172,38 @@ app.post('/api/save', (req, res) => {
   };
 
   saveDb(playersDb);
-  res.json({ status: 'ok', message: 'Данные сохранены на сервере!' });
+
+  // Sync real player into their selected clan roster automatically
+  const targetClanId = String(parsedHero.clanId || 'clan_crimson_dawn');
+  const clan = clansDb[targetClanId];
+  if (clan) {
+    const existingMember = clan.members.find((m) => m.id === id);
+    if (existingMember) {
+      existingMember.name = playerName;
+      existingMember.cls = playerCls;
+      existingMember.level = playerLevel;
+      existingMember.lastActive = Date.now();
+    } else {
+      clan.members.push({
+        id,
+        name: playerName,
+        cls: playerCls,
+        level: playerLevel,
+        role: clan.members.length === 0 ? 'Глава Ордена' : 'Гладиатор',
+        damageDealt: Number(parsedHero.clanDamageTotal || 0),
+        donatedGold: 0,
+        lastActive: Date.now(),
+      });
+    }
+    saveClansDb(clansDb);
+  }
+
+  res.json({
+    status: 'ok',
+    message: 'Данные синхронизированы (Telegram Cloud + Сервер Арены)!',
+    onlineCount: getOnlinePresenceList().length,
+    totalPlayers: Object.keys(playersDb).length,
+  });
 });
 
 // GET /api/load/:userId
@@ -248,7 +220,10 @@ app.get('/api/load/:userId', (req, res) => {
 // GET /api/leaderboard
 app.get('/api/leaderboard', (req, res) => {
   const sort = String(req.query.sort || 'pvp');
-  const list = Object.values(playersDb);
+  const list = Object.values(playersDb).filter(
+    (p) => !LEGACY_BOT_IDS.has(p.id) && !LEGACY_BOT_NAMES.has(p.name)
+  );
+  const onlineIds = new Set(getOnlinePresenceList().map((u) => u.playerId));
 
   list.sort((a, b) => {
     if (sort === 'pve') return b.maxFloor - a.maxFloor;
@@ -258,7 +233,9 @@ app.get('/api/leaderboard', (req, res) => {
 
   res.json({
     status: 'ok',
-    leaderboard: list.slice(0, 10).map((p) => ({
+    onlineCount: onlineIds.size,
+    totalPlayers: list.length,
+    leaderboard: list.slice(0, 50).map((p) => ({
       id: p.id,
       name: p.name,
       cls: p.cls,
@@ -267,6 +244,8 @@ app.get('/api/leaderboard', (req, res) => {
       maxFloor: p.maxFloor,
       gold: p.gold,
       fights: p.fights,
+      isOnline: onlineIds.has(p.id) || Date.now() - p.updatedAt < 120000,
+      hero_data: p.hero_data,
     })),
   });
 });
@@ -275,13 +254,36 @@ app.get('/api/leaderboard', (req, res) => {
 app.get('/api/pvp_opponent/:level', (req, res) => {
   const targetLvl = Number(req.params.level) || 1;
   const excludeId = String(req.query.exclude_id || '');
-  const all = Object.values(playersDb).filter((p) => p.id !== excludeId);
+  const targetOpponentId = String(req.query.target_id || '');
+  const all = Object.values(playersDb).filter(
+    (p) =>
+      p.id !== excludeId &&
+      !LEGACY_BOT_IDS.has(p.id) &&
+      !LEGACY_BOT_NAMES.has(p.name)
+  );
 
-  const nearby = all.filter((p) => Math.abs(p.level - targetLvl) <= 5);
+  if (targetOpponentId && playersDb[targetOpponentId]) {
+    const exact = playersDb[targetOpponentId];
+    res.json({
+      status: 'ok',
+      opponent: {
+        id: exact.id,
+        name: exact.name,
+        cls: exact.cls,
+        level: exact.level,
+        rating: exact.rating,
+        maxFloor: exact.maxFloor,
+        hero_data: exact.hero_data,
+      },
+    });
+    return;
+  }
+
+  const nearby = all.filter((p) => Math.abs(p.level - targetLvl) <= 8);
   const pool = nearby.length > 0 ? nearby : all;
 
   if (pool.length === 0) {
-    res.json({ status: 'not_found' });
+    res.json({ status: 'not_found', totalRealPlayers: Object.keys(playersDb).length });
     return;
   }
 
@@ -289,10 +291,12 @@ app.get('/api/pvp_opponent/:level', (req, res) => {
   res.json({
     status: 'ok',
     opponent: {
+      id: picked.id,
       name: picked.name,
       cls: picked.cls,
       level: picked.level,
       rating: picked.rating,
+      maxFloor: picked.maxFloor,
       hero_data: picked.hero_data,
     },
   });
@@ -369,75 +373,22 @@ const SEED_CLANS: StoredClan[] = [
     faction: 'alliance',
     doctrine: 'vanguard',
     crestId: 'crest_crimson',
-    warPoints: 14850,
-    level: 5,
-    exp: 3400,
-    expNext: 5000,
-    treasuryGold: 145000,
+    warPoints: 2500,
+    level: 1,
+    exp: 0,
+    expNext: 1500,
+    treasuryGold: 0,
     activeBoss: {
       bossId: 'cb_1',
       name: 'Морг’Гул, Костяной Исполин Цитадели',
       imgId: 28,
       stageTier: 1,
-      hp: 142500,
+      hp: 250000,
       maxHp: 250000,
-      defeatedCount: 3,
+      defeatedCount: 0,
     },
-    members: [
-      {
-        id: 'p1',
-        name: 'Nagibator99',
-        cls: 'berserk',
-        level: 84,
-        role: 'Глава Ордена',
-        damageDealt: 54200,
-        donatedGold: 65000,
-        lastActive: Date.now() - 120000,
-      },
-      {
-        id: 'p3',
-        name: 'Paladinus',
-        cls: 'knight',
-        level: 75,
-        role: 'Маршал',
-        damageDealt: 31800,
-        donatedGold: 45000,
-        lastActive: Date.now() - 360000,
-      },
-      {
-        id: 'p4',
-        name: 'Sylvanas',
-        cls: 'ranger',
-        level: 68,
-        role: 'Ветеран',
-        damageDealt: 21500,
-        donatedGold: 35000,
-        lastActive: Date.now() - 540000,
-      },
-    ],
-    chronicles: [
-      {
-        id: 'c_init_1',
-        author: 'Nagibator99',
-        text: 'Нанес 18,450 урона Клановому Боссу «Морг’Гул»! Щит босса трещит по швам!',
-        type: 'boss',
-        timestamp: Date.now() - 600000,
-      },
-      {
-        id: 'c_init_2',
-        author: 'Paladinus',
-        text: 'Пожертвовал 15,000 💰 в Казну Ордена. Знамя Войны усилено до Ур. 5!',
-        type: 'donate',
-        timestamp: Date.now() - 320000,
-      },
-      {
-        id: 'c_init_3',
-        author: 'Sylvanas',
-        text: 'Братья по оружию, добиваем Морг’Гула до 50% HP, чтобы открыть Золотой Сундук Осады!',
-        type: 'chat',
-        timestamp: Date.now() - 120000,
-      },
-    ],
+    members: [],
+    chronicles: [],
   },
   {
     id: 'clan_ash_legion',
@@ -449,51 +400,22 @@ const SEED_CLANS: StoredClan[] = [
     faction: 'dark',
     doctrine: 'vanguard',
     crestId: 'crest_void',
-    warPoints: 16200,
-    level: 6,
-    exp: 4900,
-    expNext: 6000,
-    treasuryGold: 210000,
+    warPoints: 2500,
+    level: 1,
+    exp: 0,
+    expNext: 1500,
+    treasuryGold: 0,
     activeBoss: {
       bossId: 'cb_2',
       name: 'Азгарот, Пожиратель Солнц',
       imgId: 29,
       stageTier: 2,
-      hp: 510000,
+      hp: 850000,
       maxHp: 850000,
-      defeatedCount: 5,
+      defeatedCount: 0,
     },
-    members: [
-      {
-        id: 'p2',
-        name: 'JohnWick',
-        cls: 'shadow',
-        level: 79,
-        role: 'Глава Ордена',
-        damageDealt: 195000,
-        donatedGold: 110000,
-        lastActive: Date.now() - 180000,
-      },
-      {
-        id: 'p7',
-        name: 'ShadowFiend',
-        cls: 'shadow',
-        level: 48,
-        role: 'Ветеран',
-        damageDealt: 145000,
-        donatedGold: 100000,
-        lastActive: Date.now() - 420000,
-      },
-    ],
-    chronicles: [
-      {
-        id: 'c_void_1',
-        author: 'JohnWick',
-        text: 'Активировал Осаду II Стадии против Азгарота (850,000 HP)!',
-        type: 'system',
-        timestamp: Date.now() - 500000,
-      },
-    ],
+    members: [],
+    chronicles: [],
   },
   {
     id: 'clan_iron_oath',
@@ -505,51 +427,22 @@ const SEED_CLANS: StoredClan[] = [
     faction: 'alliance',
     doctrine: 'bastion',
     crestId: 'crest_golden',
-    warPoints: 11900,
-    level: 4,
-    exp: 1800,
-    expNext: 4000,
-    treasuryGold: 88000,
+    warPoints: 2500,
+    level: 1,
+    exp: 0,
+    expNext: 1500,
+    treasuryGold: 0,
     activeBoss: {
       bossId: 'cb_1',
       name: 'Морг’Гул, Костяной Исполин Цитадели',
       imgId: 28,
       stageTier: 1,
-      hp: 198000,
+      hp: 250000,
       maxHp: 250000,
-      defeatedCount: 1,
+      defeatedCount: 0,
     },
-    members: [
-      {
-        id: 'p5',
-        name: 'ArthasMenethil',
-        cls: 'knight',
-        level: 61,
-        role: 'Глава Ордена',
-        damageDealt: 32000,
-        donatedGold: 50000,
-        lastActive: Date.now() - 250000,
-      },
-      {
-        id: 'p6',
-        name: 'GutsBerserker',
-        cls: 'berserk',
-        level: 55,
-        role: 'Маршал',
-        damageDealt: 20000,
-        donatedGold: 38000,
-        lastActive: Date.now() - 390000,
-      },
-    ],
-    chronicles: [
-      {
-        id: 'c_iron_1',
-        author: 'ArthasMenethil',
-        text: 'Ждем новых гладиаторов для совместного штурма Костяного Исполина!',
-        type: 'chat',
-        timestamp: Date.now() - 400000,
-      },
-    ],
+    members: [],
+    chronicles: [],
   },
 ];
 
@@ -558,6 +451,7 @@ function loadClansDb(): Record<string, StoredClan> {
     if (fs.existsSync(CLANS_DB_PATH)) {
       const raw = fs.readFileSync(CLANS_DB_PATH, 'utf-8');
       const parsed = JSON.parse(raw) as Record<string, StoredClan>;
+      let modified = false;
       Object.values(parsed).forEach((c) => {
         if (!c.faction) c.faction = c.id === 'clan_ash_legion' ? 'dark' : 'alliance';
         if (!c.doctrine) c.doctrine = c.id === 'clan_iron_oath' ? 'bastion' : 'vanguard';
@@ -569,7 +463,25 @@ function loadClansDb(): Record<string, StoredClan> {
               ? 'crest_golden'
               : 'crest_crimson';
         }
+        const prevMembersLen = (c.members || []).length;
+        c.members = (c.members || []).filter(
+          (m) => !LEGACY_BOT_IDS.has(m.id) && !LEGACY_BOT_NAMES.has(m.name)
+        );
+        const prevChronLen = (c.chronicles || []).length;
+        c.chronicles = (c.chronicles || []).filter(
+          (ch) => !LEGACY_BOT_NAMES.has(ch.author) && (!ch.authorId || !LEGACY_BOT_IDS.has(ch.authorId))
+        );
+        if (c.members.length !== prevMembersLen || c.chronicles.length !== prevChronLen) {
+          modified = true;
+        }
       });
+      if (modified) {
+        try {
+          fs.writeFileSync(CLANS_DB_PATH, JSON.stringify(parsed, null, 2), 'utf-8');
+        } catch {
+          // ignore
+        }
+      }
       return parsed;
     }
   } catch {
@@ -939,59 +851,25 @@ app.post('/api/clan/select-boss', (req, res) => {
 // ============================================================================
 const GLOBAL_CHAT_DB_PATH = path.resolve(DATA_DIR, 'arena_global_chat_db.json');
 
-const SEED_GLOBAL_CHAT: ClanChronicleEntry[] = [
-  {
-    id: 'g_init_1',
-    author: 'Nagibator99',
-    authorId: 'p1',
-    authorCls: 'berserk',
-    authorLevel: 84,
-    authorRole: 'Глава Ордена',
-    clanTag: 'DAWN',
-    text: 'Орден [DAWN] открывает набор гладиаторов 20+ уровня! Штурмуем Морг’Гула в 21:00!',
-    type: 'chat',
-    reactions: { '🔥': 4, '⚔️': 3 },
-    timestamp: Date.now() - 480000,
-  },
-  {
-    id: 'g_init_2',
-    author: 'JohnWick',
-    authorId: 'p2',
-    authorCls: 'shadow',
-    authorLevel: 79,
-    authorRole: 'Глава Ордена',
-    clanTag: 'VOID',
-    text: 'Пробил 85-й этаж Вечной Башни через подкласс «Жнец Бездны». Изумрудный сет решает!',
-    type: 'tactical',
-    reactions: { '💎': 5, '🔥': 2 },
-    timestamp: Date.now() - 240000,
-  },
-  {
-    id: 'g_init_3',
-    author: 'Sylvanas',
-    authorId: 'p4',
-    authorCls: 'ranger',
-    authorLevel: 68,
-    authorRole: 'Ветеран',
-    clanTag: 'DAWN',
-    text: 'Всем удачной охоты в Колизее! Не забывайте закалять оружие до +10 с 100% шансом.',
-    type: 'chat',
-    reactions: { '🛡️': 3 },
-    timestamp: Date.now() - 95000,
-  },
-];
-
 function loadGlobalChatDb(): ClanChronicleEntry[] {
   try {
     if (fs.existsSync(GLOBAL_CHAT_DB_PATH)) {
       const raw = fs.readFileSync(GLOBAL_CHAT_DB_PATH, 'utf-8');
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (Array.isArray(parsed)) {
+        const cleaned = parsed.filter(
+          (m: ClanChronicleEntry) =>
+            !LEGACY_BOT_NAMES.has(m.author) &&
+            (!m.authorId || !LEGACY_BOT_IDS.has(m.authorId)) &&
+            !['g_init_1', 'g_init_2', 'g_init_3'].includes(m.id)
+        );
+        return cleaned;
+      }
     }
   } catch {
     // fallback
   }
-  return [...SEED_GLOBAL_CHAT];
+  return [];
 }
 
 function saveGlobalChatDb(list: ClanChronicleEntry[]) {
@@ -1047,7 +925,11 @@ function broadcastWs(payload: Record<string, unknown>, targetClanId?: string) {
 }
 
 const wss = new WebSocketServer({ noServer: true });
-const hmrFallbackWss = new WebSocketServer({ noServer: true });
+const hmrFallbackWss = new WebSocketServer({
+  noServer: true,
+  handleProtocols: (protocols) =>
+    protocols.has('vite-hmr') ? 'vite-hmr' : Array.from(protocols)[0] || false,
+});
 
 httpServer.on('upgrade', (req, socket, head) => {
   const url = req.url || '';
@@ -1798,7 +1680,7 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        hmr: false,
       },
       appType: 'spa',
     });

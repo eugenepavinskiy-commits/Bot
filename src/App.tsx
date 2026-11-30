@@ -66,6 +66,12 @@ import {
 } from './components/ClanChatModal';
 import { soundEngine } from './utils/sound';
 import {
+  getRealPlayerIdentity,
+  saveToTelegramCloudServers,
+  loadFromTelegramCloudServers,
+  getTelegramCloudStorage,
+} from './utils/telegramCloud';
+import {
   Shield,
   Swords,
   Sparkles,
@@ -231,10 +237,11 @@ interface HeroState {
 }
 
 const getTelegramUser = () => {
-  const tgUser = window.Telegram?.WebApp?.initDataUnsafe?.user;
+  const real = getRealPlayerIdentity();
   return {
-    id: tgUser?.id ? String(tgUser.id) : 'local_gladiator_1',
-    name: tgUser?.first_name || 'Гладиатор',
+    id: real.id,
+    name: real.name,
+    isTelegramNative: real.isTelegramNative,
   };
 };
 
@@ -365,6 +372,7 @@ export default function App() {
     return merged;
   });
   const [hero, setHero] = useState<HeroState>(() => {
+    const realIdentity = getTelegramUser();
     try {
       const saved = localStorage.getItem('arena_rpg_preview_hero_v1');
       if (saved) {
@@ -380,12 +388,34 @@ export default function App() {
             }
           });
         }
-        return { ...DEFAULT_HERO, ...parsedHero };
+        // Upgrade legacy local placeholder ID to real Telegram ID or unique player UUID
+        const resolvedId =
+          !parsedHero.id ||
+          parsedHero.id === 'local_gladiator_1' ||
+          (realIdentity.isTelegramNative && !parsedHero.id.startsWith('tg_'))
+            ? realIdentity.id
+            : parsedHero.id;
+        const resolvedName =
+          realIdentity.isTelegramNative &&
+          (!parsedHero.name || parsedHero.name === 'Гладиатор')
+            ? realIdentity.name
+            : parsedHero.name || realIdentity.name;
+
+        return {
+          ...DEFAULT_HERO,
+          ...parsedHero,
+          id: resolvedId,
+          name: resolvedName,
+        };
       }
     } catch {
       // Fallback
     }
-    return DEFAULT_HERO;
+    return {
+      ...DEFAULT_HERO,
+      id: realIdentity.id,
+      name: realIdentity.name,
+    };
   });
 
   const [currentScreen, setCurrentScreen] = useState<ScreenId>('hero');
@@ -661,11 +691,15 @@ export default function App() {
     },
   };
 
-  // Live Clan Chat Drawer, Cloud Save Modal & Payment Gateway Modal states
+  // Live Clan Chat Drawer, Cloud Save Modal, Unified Settings Menu & Payment Gateway Modal states
   const [showClanChatDrawer, setShowClanChatDrawer] = useState<boolean>(false);
   const [chatUnreadCount, setChatUnreadCount] = useState<number>(0);
   const [showCloudSaveModal, setShowCloudSaveModal] = useState<boolean>(false);
   const [showPaymentGatewayModal, setShowPaymentGatewayModal] = useState<boolean>(false);
+  const [showSettingsMenuModal, setShowSettingsMenuModal] = useState<boolean>(false);
+  const [tgCloudSynced, setTgCloudSynced] = useState<boolean>(() =>
+    Boolean(getTelegramCloudStorage())
+  );
 
   // Graphics Quality / Low-End Smartphone Performance Mode ('ultra' | 'lite')
   const [perfMode, setPerfMode] = useState<'ultra' | 'lite'>(() => {
@@ -771,12 +805,62 @@ export default function App() {
     droppedItem: GameItem | null;
   } | null>(null);
 
-  // Initialize Telegram WebApp SDK if available & load uploaded static assets list
+  // Initialize Telegram WebApp SDK, load save directly from Telegram CloudStorage servers, & load static assets
   useEffect(() => {
     if (window.Telegram?.WebApp) {
       window.Telegram.WebApp.ready();
       window.Telegram.WebApp.expand();
     }
+
+    // 1. Load directly from Telegram's CloudStorage servers (window.Telegram.WebApp.CloudStorage)
+    loadFromTelegramCloudServers<HeroState, Record<string, GameItem>>()
+      .then((res) => {
+        if (res.ok && res.payload?.hero) {
+          setTgCloudSynced(true);
+          const cloudHero = res.payload.hero;
+          setHero((prev) => {
+            // Restore if cloud save has higher or equal progress
+            if (
+              (cloudHero.level || 1) > prev.level ||
+              (cloudHero.maxFloor || 1) > prev.maxFloor ||
+              (cloudHero.pveFights || 0) > prev.pveFights
+            ) {
+              return { ...DEFAULT_HERO, ...prev, ...cloudHero };
+            }
+            return prev;
+          });
+          if (res.payload.customItems && typeof res.payload.customItems === 'object') {
+            setItemsDb((prev) => ({ ...prev, ...res.payload!.customItems }));
+          }
+          return;
+        }
+
+        // 2. Fallback: Load from game server by real Telegram User ID
+        const realUser = getTelegramUser();
+        fetch(`/api/load/${encodeURIComponent(realUser.id)}`)
+          .then((r) => r.json())
+          .then((data) => {
+            if (data.status === 'ok' && data.hero_data) {
+              try {
+                const serverHero = JSON.parse(data.hero_data) as HeroState;
+                setHero((prev) => {
+                  if (
+                    (serverHero.level || 1) > prev.level ||
+                    (serverHero.maxFloor || 1) > prev.maxFloor
+                  ) {
+                    return { ...DEFAULT_HERO, ...prev, ...serverHero, id: realUser.id };
+                  }
+                  return prev;
+                });
+              } catch {
+                // ignore
+              }
+            }
+          })
+          .catch(() => {});
+      })
+      .catch(() => {});
+
     fetch('/api/static-assets')
       .then((r) => r.json())
       .then((data) => {
@@ -806,7 +890,7 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toastMsg]);
 
-  // Persist save locally + sync to backend /api/save
+  // Persist save directly to Telegram CloudStorage servers + sync live profile to /api/save
   useEffect(() => {
     try {
       localStorage.setItem('arena_rpg_preview_hero_v1', JSON.stringify(hero));
@@ -819,6 +903,26 @@ export default function App() {
     let toastHideTimer: ReturnType<typeof setTimeout> | null = null;
 
     const syncTimer = setTimeout(() => {
+      // Extract only custom/upgraded items to keep Telegram CloudStorage chunks compact
+      const customItemsOnly: Record<string, GameItem> = {};
+      Object.entries(itemsDb).forEach(([k, v]) => {
+        if (!INITIAL_ITEMS_DB[k]) {
+          customItemsOnly[k] = v;
+        }
+      });
+      const secretShopRaw =
+        typeof localStorage !== 'undefined'
+          ? localStorage.getItem('arena_secret_merchant_v2')
+          : null;
+
+      // 1. Direct write to Telegram CloudStorage servers
+      saveToTelegramCloudServers(hero, customItemsOnly, secretShopRaw)
+        .then((tgRes) => {
+          if (tgRes.ok) setTgCloudSynced(true);
+        })
+        .catch(() => {});
+
+      // 2. Sync public profile for real-time Leaderboard, Clans & PvP Arena
       fetch('/api/save', {
         method: 'POST',
         headers: {
@@ -826,7 +930,7 @@ export default function App() {
           'X-Telegram-Init-Data': window.Telegram?.WebApp?.initData || '',
         },
         body: JSON.stringify({
-          id: hero.id || 'local_gladiator_1',
+          id: hero.id,
           name: hero.name,
           class_id: hero.baseClass,
           level: hero.level,
@@ -2107,33 +2211,30 @@ export default function App() {
         addPopup('enemy', `-${hDmg}`, 'text-rose-400');
       }
 
-      // Co-Op Clan Vanguard Allied Strike during Clan Boss Siege or Joint Faction Raid!
+      // Co-Op Clan Vanguard Allied Strike during Clan Boss Siege or Joint Faction Raid (Only real clanmates!)
       let allyStrikeDmg = 0;
       let allyHelperName = enemy.lastAllyHelper;
       if ((enemy.isClanBoss || enemy.isJointRaid) && hDmg > 0) {
         const allies = (currentClan?.members || []).filter((m) => m.id !== hero.id);
-        const pickedAlly =
-          allies.length > 0
-            ? allies[(enemy.turnCounter + Math.floor(hDmg)) % allies.length]
-            : { name: 'Nagibator99', cls: 'berserk' as ClassId };
-        allyHelperName = pickedAlly.name;
-        const isVanguardBossBonus =
-          (enemy.clanBossData?.id === 'cb_2' || enemy.isJointRaid) && combo >= 2;
-        const doctrineVanguardBonus = currentClan?.doctrine === 'vanguard' ? 0.15 : 0;
-        const synergyMult =
-          (isVanguardBossBonus ? 0.88 : combo >= 2 ? 0.65 : 0.42) +
-          doctrineVanguardBonus;
-        allyStrikeDmg = Math.max(25, Math.floor(hDmg * synergyMult));
-        nextEnemyHp = Math.max(0, nextEnemyHp - allyStrikeDmg);
-        setTimeout(() => {
-          addPopup('enemy', `🤝 ${pickedAlly.name} -${allyStrikeDmg}`, 'text-sky-300');
-        }, 120);
-        pushLog(
-          `🤝 Залп ${
-            enemy.isJointRaid ? 'Альянса Кланов' : 'Соратника'
-          } [${pickedAlly.name}]: +${allyStrikeDmg} совместного урона!`,
-          'skill'
-        );
+        if (allies.length > 0) {
+          const pickedAlly = allies[(enemy.turnCounter + Math.floor(hDmg)) % allies.length];
+          allyHelperName = pickedAlly.name;
+          const isVanguardBossBonus =
+            (enemy.clanBossData?.id === 'cb_2' || enemy.isJointRaid) && combo >= 2;
+          const doctrineVanguardBonus = currentClan?.doctrine === 'vanguard' ? 0.15 : 0;
+          const synergyMult =
+            (isVanguardBossBonus ? 0.88 : combo >= 2 ? 0.65 : 0.42) +
+            doctrineVanguardBonus;
+          allyStrikeDmg = Math.max(25, Math.floor(hDmg * synergyMult));
+          nextEnemyHp = Math.max(0, nextEnemyHp - allyStrikeDmg);
+          setTimeout(() => {
+            addPopup('enemy', `🤝 ${pickedAlly.name} -${allyStrikeDmg}`, 'text-sky-300');
+          }, 120);
+          pushLog(
+            `🤝 Залп реального соратника [${pickedAlly.name}]: +${allyStrikeDmg} совместного урона!`,
+            'skill'
+          );
+        }
       }
 
       // Lifesteal + Berserk Regeneration (b3a) + Dark Covenant Blood Harvest
@@ -3354,36 +3455,62 @@ export default function App() {
     );
   };
 
-  // Start PvP Match (Fetches real opponent from /api/pvp_opponent/:level)
-  const startPvP = async () => {
+  // Start PvP Match (Fetches real opponent from /api/pvp_opponent/:level or specific challenged real player ID)
+  const startPvP = async (targetOpponentId?: string) => {
     soundEngine.play('click');
     setCombatMode('pvp');
 
-    let pickedName = 'Nagibator99';
-    let pickedCls: ClassId = 'berserk';
+    let pickedName = `Зеркальная Тень (${hero.name})`;
+    let pickedCls: ClassId = hero.baseClass;
+    let pickedLvl = hero.level;
+    let realOpponentFound = false;
+    let opponentHp = Math.floor(computed.hp * 0.94);
+    let opponentAtk = Math.floor(computed.damage * 0.88);
+    let opponentArmor = Math.floor(computed.armor * 0.88);
 
     try {
+      const targetQuery = targetOpponentId
+        ? `&target_id=${encodeURIComponent(targetOpponentId)}`
+        : '';
       const res = await fetch(
-        `/api/pvp_opponent/${hero.level}?exclude_id=${encodeURIComponent(hero.id)}`
+        `/api/pvp_opponent/${hero.level}?exclude_id=${encodeURIComponent(hero.id)}${targetQuery}`
       );
       if (res.ok) {
         const data = await res.json();
         if (data.status === 'ok' && data.opponent) {
+          realOpponentFound = true;
           pickedName = data.opponent.name;
           pickedCls = (data.opponent.cls as ClassId) || 'knight';
+          pickedLvl = Number(data.opponent.level) || hero.level;
+
+          if (typeof data.opponent.hero_data === 'string' && data.opponent.hero_data) {
+            try {
+              const oppHero = JSON.parse(data.opponent.hero_data) as HeroState;
+              const lvlRatio = Math.max(0.65, Math.min(1.45, (oppHero.level || pickedLvl) / Math.max(1, hero.level)));
+              opponentHp = Math.max(120, Math.floor(computed.hp * 0.92 * lvlRatio));
+              opponentAtk = Math.max(15, Math.floor(computed.damage * 0.86 * lvlRatio));
+              opponentArmor = Math.max(10, Math.floor(computed.armor * 0.85 * lvlRatio));
+            } catch {
+              // use level-scaled defaults
+            }
+          }
         }
       }
     } catch {
-      const fallback =
-        MOCK_LEADERBOARD[Math.floor(Math.random() * MOCK_LEADERBOARD.length)];
-      pickedName = fallback.name;
-      pickedCls = fallback.cls;
+      // network error fallback
+    }
+
+    if (!realOpponentFound) {
+      showToast(
+        'На Арене пока нет других игроков онлайн — вызвана ваша Зеркальная Тень! Пригласите друзей в Telegram-бот.',
+        'info'
+      );
     }
 
     const zones: ZoneId[] = ['head', 'chest', 'legs'];
     const pvpEnemy: EnemyEntity = {
       name: pickedName,
-      floor: hero.level,
+      floor: pickedLvl,
       icon: CLASSES[pickedCls].icon,
       themeColor: CLASSES[pickedCls].color,
       playerAvatarUrl: CLASS_AVATARS[pickedCls],
@@ -3391,17 +3518,17 @@ export default function App() {
       isMiniBoss: false,
       isRaid: false,
       isPlayer: true,
-      hp: Math.floor(computed.hp * 0.92),
-      maxHp: Math.floor(computed.hp * 0.92),
+      hp: opponentHp,
+      maxHp: opponentHp,
       nextAtkZone: zones[Math.floor(Math.random() * 3)],
       turnCounter: 1,
       ratingReward: 25 + Math.floor(Math.random() * 10),
       stats: {
-        atk: Math.floor(computed.damage * 0.85),
-        armor: Math.floor(computed.armor * 0.85),
+        atk: opponentAtk,
+        armor: opponentArmor,
         critChance: 12,
         dodge: 8,
-        armorPen: hero.level,
+        armorPen: pickedLvl,
       },
     };
     setEnemy(pvpEnemy);
@@ -3415,10 +3542,13 @@ export default function App() {
     setCombatLogs([
       {
         id: `pvp-${Date.now()}`,
-        text: `Колизей Вечности: Ваш соперник — гладиатор ${pickedName}!`,
+        text: realOpponentFound
+          ? `Колизей Вечности: Ваш соперник — реальный игрок ${pickedName} (Ур. ${pickedLvl})!`
+          : `Колизей Вечности: Тренировочная дуэль против «${pickedName}» (ожидание реальных игроков)!`,
         tone: 'sys',
       },
     ]);
+    setInspectedProfile(null);
     setCurrentScreen('PVE');
   };
 
@@ -4292,92 +4422,48 @@ export default function App() {
             }
       }
     >
-      {/* 1. Unified Compact Top Bar (Phones, Tablets & Desktop) */}
-      <header className="flex items-center justify-between gap-1.5 sm:gap-2 px-2 sm:px-5 h-11 sm:h-12 shrink-0 border-b border-amber-500/20 bg-zinc-950/95 backdrop-blur-md z-40 shadow-[0_4px_20px_rgba(0,0,0,0.85)]">
-        <div className="flex items-center gap-1.5 sm:gap-4 min-w-0">
+      {/* 1. Ultra-Clean Decluttered Top Bar (Title + Telegram Cloud Status + Chat & Menu) */}
+      <header className="flex items-center justify-between gap-2 px-3 sm:px-5 h-10 sm:h-11 shrink-0 border-b border-amber-500/20 bg-zinc-950/95 backdrop-blur-md z-40 shadow-[0_4px_20px_rgba(0,0,0,0.85)]">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
           <button
             onClick={() => {
               setViewLayout('mobile');
               setCurrentScreen('hero');
             }}
-            className="font-display text-[11px] sm:text-base font-extrabold tracking-wider text-transparent bg-clip-text bg-gradient-to-r from-amber-200 via-amber-400 to-amber-600 whitespace-nowrap shrink-0 cursor-pointer"
+            className="font-display text-xs sm:text-sm font-extrabold tracking-wider text-transparent bg-clip-text bg-gradient-to-r from-amber-200 via-amber-400 to-amber-600 whitespace-nowrap shrink-0 cursor-pointer"
           >
             ⚔️ КРОВЬ И КЛЯТВА
           </button>
 
-          <nav className="hidden lg:flex items-center gap-4 text-xs font-medium text-zinc-400">
-            <button
-              onClick={() => {
-                if (viewLayout === 'architecture') setViewLayout('mobile');
-                setCurrentScreen('hero');
-              }}
-              className={`hover:text-amber-300 transition-colors whitespace-nowrap cursor-pointer ${
-                viewLayout !== 'architecture' && currentScreen === 'hero'
-                  ? 'text-amber-400 font-semibold'
-                  : ''
-              }`}
-            >
-              Лагерь
-            </button>
-            <button
-              onClick={() => {
-                if (viewLayout === 'architecture') setViewLayout('mobile');
-                setCurrentScreen('PVE');
-              }}
-              className={`hover:text-amber-300 transition-colors whitespace-nowrap cursor-pointer ${
-                viewLayout !== 'architecture' && currentScreen === 'PVE'
-                  ? 'text-amber-400 font-semibold'
-                  : ''
-              }`}
-            >
-              Башня
-            </button>
-            <button
-              onClick={() => {
-                if (viewLayout === 'architecture') setViewLayout('mobile');
-                setCurrentScreen('boss');
-              }}
-              className={`hover:text-amber-300 transition-colors whitespace-nowrap cursor-pointer ${
-                viewLayout !== 'architecture' &&
-                (currentScreen === 'boss' || currentScreen === 'arena')
-                  ? 'text-amber-400 font-semibold'
-                  : ''
-              }`}
-            >
-              Рейды & PvP
-            </button>
-            <button
-              onClick={() => {
-                if (viewLayout === 'architecture') setViewLayout('mobile');
-                setCurrentScreen('friends');
-              }}
-              className={`hover:text-amber-300 transition-colors whitespace-nowrap cursor-pointer ${
-                viewLayout !== 'architecture' && currentScreen === 'friends'
-                  ? 'text-amber-400 font-semibold'
-                  : ''
-              }`}
-            >
-              🏰 Клан ({currentClan?.members?.length || 5}/30)
-            </button>
-          </nav>
+          <button
+            onClick={() => {
+              soundEngine.play('click');
+              setShowCloudSaveModal(true);
+            }}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-emerald-500/40 bg-emerald-950/60 hover:bg-emerald-900/60 text-[10px] font-bold text-emerald-300 cursor-pointer transition-colors"
+            title="Хранение данных на серверах Telegram CloudStorage"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+            <span>{tgCloudSynced ? 'TG Cloud' : 'TG Sync'}</span>
+          </button>
         </div>
 
-        {/* Right Controls: Live Clan Chat, Cloud Save, PWA Install, Graphics Quality (60 FPS Eco vs Ultra), Tutorial, Fair Play, Audio, Layout Switcher */}
-        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+        {/* Clean Right Controls: ONLY Live Chat & Unified Settings Menu */}
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             onClick={() => {
               soundEngine.play('click');
               setShowClanChatDrawer(true);
               setChatUnreadCount(0);
             }}
-            className="relative px-2 sm:px-2.5 py-1 rounded-lg border border-amber-400/60 bg-gradient-to-r from-amber-950/90 to-rose-950/80 hover:from-amber-900 hover:to-rose-900 text-amber-200 text-[10px] sm:text-xs font-extrabold transition-all flex items-center gap-1 cursor-pointer active:scale-95 shadow-[0_0_12px_rgba(245,158,11,0.25)]"
-            title="Живой чат Клана и Общий зал Арены (WebSockets Real-Time)"
+            className="relative px-2.5 py-1 rounded-lg border border-amber-400/60 bg-gradient-to-r from-amber-950/90 to-rose-950/80 hover:from-amber-900 hover:to-rose-900 text-amber-200 text-[11px] font-extrabold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95"
+            title="Живой чат Клана и Общий зал Арены"
           >
             <MessageSquare className="w-3.5 h-3.5 text-amber-400" />
             <span>Чат</span>
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
             {chatUnreadCount > 0 && (
-              <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-rose-500 text-white text-[9px] font-black">
+              <span className="px-1.5 py-0.2 rounded-full bg-rose-500 text-white text-[9px] font-black">
                 {chatUnreadCount}
               </span>
             )}
@@ -4386,151 +4472,14 @@ export default function App() {
           <button
             onClick={() => {
               soundEngine.play('click');
-              setShowCloudSaveModal(true);
+              setShowSettingsMenuModal(true);
             }}
-            className="px-1.5 sm:px-2 py-1 rounded-lg border border-sky-500/45 bg-sky-950/80 hover:bg-sky-900/80 text-sky-200 text-[10px] sm:text-xs font-extrabold transition-all flex items-center gap-1 cursor-pointer active:scale-95"
-            title="Облачное сохранение, Код Переноса аккаунта и резервная копия"
+            className="px-2.5 py-1 rounded-lg border border-zinc-700 bg-zinc-900/90 hover:border-amber-500/50 text-zinc-200 text-[11px] font-extrabold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95"
+            title="Меню: Telegram Cloud, Звук, Графика 60 FPS, Обучение и Настройки"
           >
-            <Cloud className="w-3.5 h-3.5 text-sky-400" />
-            <span className="hidden md:inline">Сейв</span>
+            <Wrench className="w-3.5 h-3.5 text-amber-400" />
+            <span>Меню</span>
           </button>
-
-          <PWAInstallButton compact />
-
-          <button
-            onClick={togglePerfMode}
-            className={`px-1.5 sm:px-2 py-1 rounded-lg border text-[10px] sm:text-xs font-extrabold transition-all flex items-center gap-1 cursor-pointer active:scale-95 ${
-              perfMode === 'lite'
-                ? 'bg-emerald-950/90 border-emerald-400/60 text-emerald-300'
-                : 'bg-zinc-900/90 border-amber-500/35 text-amber-200 hover:border-amber-400'
-            }`}
-            title={
-              perfMode === 'lite'
-                ? 'Режим ЭКО 60 FPS активен (для слабых смартфонов — без лагов и нагрева)'
-                : 'Переключить графику в режим ЭКО 60 FPS для слабых смартфонов'
-            }
-          >
-            <span>{perfMode === 'lite' ? '⚡' : '✨'}</span>
-            <span>{perfMode === 'lite' ? 'ЭКО 60FPS' : 'УЛЬТРА'}</span>
-          </button>
-
-          <button
-            onClick={() => {
-              soundEngine.play('click');
-              setShowScreenHelp((prev) => !prev);
-            }}
-            className={`px-2 sm:px-2.5 py-1 rounded-lg border text-[10px] sm:text-xs font-extrabold transition-all flex items-center gap-1 cursor-pointer active:scale-95 ${
-              showScreenHelp
-                ? 'bg-sky-500 text-zinc-950 border-sky-200 shadow-[0_0_16px_rgba(56,189,248,0.8)]'
-                : 'bg-sky-950/85 hover:bg-sky-900 border-sky-400/60 text-sky-200'
-            }`}
-            title="Подсветить активные кнопки действий (Атака, Защита, Навык) и показать пояснение механики текущего экрана"
-          >
-            <span className="font-black text-xs sm:text-sm leading-none">?</span>
-            <span className="hidden sm:inline">Подсказка</span>
-          </button>
-
-          <button
-            onClick={() => {
-              soundEngine.play('click');
-              setTutorialStep(0);
-              setShowTutorialModal(true);
-            }}
-            className="px-1.5 sm:px-2 py-1 rounded-lg border border-amber-500/40 bg-amber-950/60 hover:bg-amber-900/70 text-amber-200 text-[10px] sm:text-xs font-bold transition-all flex items-center gap-1 cursor-pointer"
-            title="Стартовое обучение и тактический гайд"
-          >
-            <span>📘</span>
-            <span className="hidden md:inline">Обучение</span>
-          </button>
-          <button
-            onClick={() => {
-              const nextFair = !fairPlayMode;
-              setFairPlayMode(nextFair);
-              soundEngine.play('click');
-              showToast(
-                nextFair
-                  ? '🛡️ Честная Игра ВКЛЮЧЕНА: читы песочницы и эксплойты заблокированы!'
-                  : '🧪 Режим Тест-Песочницы: быстрые пресеты стадий разблокированы.',
-                nextFair ? 'success' : 'info'
-              );
-            }}
-            className={`px-1.5 sm:px-2 py-1 rounded-lg border text-[10px] sm:text-xs font-bold transition-all flex items-center gap-1 cursor-pointer ${
-              fairPlayMode
-                ? 'bg-emerald-950/85 border-emerald-500/50 text-emerald-300'
-                : 'bg-amber-950/80 border-amber-500/40 text-amber-300'
-            }`}
-            title="Переключить защиту Честной Игры (Анти-Чит / Песочница)"
-          >
-            <Shield className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-            <span className="hidden sm:inline">{fairPlayMode ? 'Честная' : 'Тест'}</span>
-          </button>
-
-          <button
-            onClick={() => {
-              const nextMuted = !sfxMuted;
-              setSfxMuted(nextMuted);
-              soundEngine.setMuted(nextMuted);
-            }}
-            className={`px-1.5 sm:px-2 py-1 rounded-lg border text-[10px] sm:text-xs font-bold transition-all flex items-center gap-1 cursor-pointer ${
-              sfxMuted
-                ? 'bg-zinc-900 border-zinc-800 text-zinc-500 hover:text-zinc-300'
-                : currentScreen === 'PVE'
-                ? 'bg-rose-950/80 border-rose-500/40 text-rose-200'
-                : 'bg-zinc-900 border-amber-500/30 text-amber-300'
-            }`}
-            title={sfxMuted ? 'Включить музыку и звуки' : 'Выключить музыку и звуки'}
-          >
-            {sfxMuted ? (
-              <VolumeX className="w-3.5 h-3.5" />
-            ) : (
-              <Volume2 className="w-3.5 h-3.5 animate-pulse" />
-            )}
-          </button>
-
-          <div className="flex items-center gap-0.5 p-0.5 bg-zinc-900/90 border border-amber-500/25 rounded-lg">
-            <button
-              onClick={() => setViewLayout('mobile')}
-              className={`px-2 py-1 text-[10px] sm:text-xs font-bold rounded-md transition-all cursor-pointer ${
-                viewLayout === 'mobile'
-                  ? 'bg-amber-400 text-zinc-950'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              📱 Игра
-            </button>
-            <button
-              onClick={() => setViewLayout('split')}
-              className={`hidden md:inline-flex px-2 py-1 text-[10px] sm:text-xs font-bold rounded-md transition-all cursor-pointer ${
-                viewLayout === 'split'
-                  ? 'bg-amber-400 text-zinc-950'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              💻 Сплит
-            </button>
-            <button
-              onClick={() => setViewLayout('architecture')}
-              className={`px-2 py-1 text-[10px] sm:text-xs font-bold rounded-md transition-all cursor-pointer ${
-                viewLayout === 'architecture'
-                  ? 'bg-amber-400 text-zinc-950'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              📂 Код
-            </button>
-          </div>
-
-          {currentScreen !== 'PVE' && viewLayout !== 'architecture' && (
-            <button
-              onClick={() => {
-                setCurrentScreen('PVE');
-                soundEngine.play('click');
-              }}
-              className="hidden sm:inline-flex px-2.5 py-1 text-[11px] font-extrabold uppercase tracking-wider aaa-btn-gold rounded-lg transition-transform active:scale-95 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              В Бой ⚔️
-            </button>
-          )}
         </div>
       </header>
 
@@ -6298,10 +6247,14 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* SCREEN 5: COLOSSEUM OF ETERNITY (PVP ARENA - Fluid 2-Col on Tablets) */}
+                  {/* SCREEN 5: COLOSSEUM OF ETERNITY (PVP ARENA - REAL PLAYERS ONLY) */}
                   {currentScreen === 'arena' && (
                     <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center my-auto">
-                      <div className="md:col-span-5 p-4 rounded-2xl bg-zinc-900/90 border border-amber-500/40 text-center space-y-2">
+                      <div className="md:col-span-5 p-4 rounded-2xl bg-zinc-900/90 border border-amber-500/40 text-center space-y-2.5">
+                        <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-950/80 border border-emerald-500/40 text-[10px] font-extrabold text-emerald-300">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                          <span>РЕАЛЬНЫЙ МУЛЬТИПЛЕЕР (БЕЗ БОТОВ)</span>
+                        </div>
                         <div className="text-[11px] font-bold text-zinc-400 uppercase">
                           Ваш Гладиаторский Рейтинг
                         </div>
@@ -6309,48 +6262,77 @@ export default function App() {
                           🏆 {hero.rating}
                         </div>
                         <p className="text-[11px] text-zinc-400">
-                          Сражайтесь с фантомами реальных игроков вашего уровня (+/- 3 ур.)
+                          Сражайтесь только с реальными игроками Telegram вашего уровня или вызывайте любого игрока из списка напрямую!
                         </p>
                         <button
-                          onClick={startPvP}
+                          onClick={() => startPvP()}
                           className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs uppercase tracking-wider cursor-pointer shadow-lg transition-colors"
                         >
-                          Искать Противника ⚔️
+                          Искать Реального Противника ⚔️
                         </button>
                       </div>
 
                       <div className="md:col-span-7 space-y-1.5">
-                        <div className="text-[11px] font-bold text-zinc-400 uppercase px-1">
-                          Чемпионы Колизея (Топ-3 Сервера)
+                        <div className="flex items-center justify-between px-1">
+                          <span className="text-[11px] font-bold text-zinc-400 uppercase">
+                            Реальные Гладиаторы Арены ({serverLeaderboard.length})
+                          </span>
+                          <span className="text-[10px] text-emerald-400 font-bold">
+                            Нажмите «⚔️ В бой» для вызова
+                          </span>
                         </div>
-                        {serverLeaderboard.slice(0, 3).map((p, idx) => (
-                          <div
-                            key={p.id}
-                            onClick={() => setInspectedProfile(p)}
-                            className="p-2.5 rounded-xl bg-zinc-900/80 border border-zinc-800 hover:border-amber-500/40 flex items-center gap-3 cursor-pointer"
-                          >
-                            <div className="w-6 text-center font-mono-num font-bold text-amber-400">
-                              #{idx + 1}
-                            </div>
-                            <img
-                              src={CLASS_AVATARS[p.cls]}
-                              alt={p.name}
-                              referrerPolicy="no-referrer"
-                              className="w-9 h-9 rounded-lg object-cover border border-zinc-700"
-                            />
-                            <div className="flex-1 min-w-0">
-                              <div className="text-xs font-bold text-zinc-100 truncate">
-                                {p.name}
-                              </div>
-                              <div className="text-[10px] text-zinc-400">
-                                {CLASSES[p.cls]?.name || 'Рыцарь'} • Ур. {p.level}
-                              </div>
-                            </div>
-                            <div className="font-mono-num text-xs font-bold text-amber-400">
-                              🏆 {p.rating}
-                            </div>
+                        {serverLeaderboard.length === 0 ? (
+                          <div className="p-4 rounded-xl bg-zinc-900/80 border border-zinc-800 text-center text-xs text-zinc-400">
+                            Вы первый реальный гладиатор на сервере! Откройте бота с другого аккаунта или пригласите друзей.
                           </div>
-                        ))}
+                        ) : (
+                          serverLeaderboard.slice(0, 5).map((p, idx) => (
+                            <div
+                              key={p.id}
+                              onClick={() => setInspectedProfile(p)}
+                              className="p-2.5 rounded-xl bg-zinc-900/80 border border-zinc-800 hover:border-amber-500/40 flex items-center gap-2.5 cursor-pointer"
+                            >
+                              <div className="w-6 text-center font-mono-num font-bold text-amber-400">
+                                #{idx + 1}
+                              </div>
+                              <img
+                                src={CLASS_AVATARS[p.cls]}
+                                alt={p.name}
+                                referrerPolicy="no-referrer"
+                                className="w-9 h-9 rounded-lg object-cover border border-zinc-700"
+                              />
+                              <div className="flex-1 min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-xs font-bold text-zinc-100 truncate">
+                                    {p.name} {p.id === hero.id ? '(Вы)' : ''}
+                                  </span>
+                                  {p.isOnline && (
+                                    <span className="px-1.5 py-0.2 rounded bg-emerald-950 border border-emerald-500/40 text-[9px] font-bold text-emerald-300">
+                                      В сети
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[10px] text-zinc-400">
+                                  {CLASSES[p.cls]?.name || 'Рыцарь'} • Ур. {p.level}
+                                </div>
+                              </div>
+                              <div className="font-mono-num text-xs font-bold text-amber-400">
+                                🏆 {p.rating}
+                              </div>
+                              {p.id !== hero.id && (
+                                <button
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    startPvP(p.id);
+                                  }}
+                                  className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-extrabold cursor-pointer shrink-0"
+                                >
+                                  ⚔️ В бой
+                                </button>
+                              )}
+                            </div>
+                          ))
+                        )}
                       </div>
                     </div>
                   )}
@@ -9755,7 +9737,7 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL 4: PLAYER PROFILE MODAL */}
+      {/* MODAL 4: PLAYER PROFILE MODAL (REAL PLAYER INSPECTION & DIRECT DUEL CHALLENGE) */}
       {inspectedProfile && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop">
           <div className="w-full max-w-xs rounded-2xl border border-zinc-700 bg-zinc-900 p-5 text-center space-y-4 shadow-2xl animate-modal-card">
@@ -9766,10 +9748,17 @@ export default function App() {
               className="w-20 h-20 rounded-2xl mx-auto object-cover border-2 border-amber-400"
             />
             <div>
-              <div className="text-base font-bold text-zinc-100">
-                {inspectedProfile.name}
+              <div className="flex items-center justify-center gap-1.5">
+                <span className="text-base font-bold text-zinc-100">
+                  {inspectedProfile.name}
+                </span>
+                {inspectedProfile.isOnline && (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-950 border border-emerald-500/40 text-[9px] font-bold text-emerald-300">
+                    🟢 В сети
+                  </span>
+                )}
               </div>
-              <div className="text-xs text-zinc-400">
+              <div className="text-xs text-zinc-400 mt-0.5">
                 {CLASSES[inspectedProfile.cls]?.name || 'Рыцарь'} • Ур.{' '}
                 {inspectedProfile.level}
               </div>
@@ -9800,12 +9789,198 @@ export default function App() {
                 </div>
               </div>
             </div>
-            <button
-              onClick={() => setInspectedProfile(null)}
-              className="w-full py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-bold text-xs cursor-pointer"
-            >
-              Закрыть Профиль
-            </button>
+            <div className="space-y-2">
+              {inspectedProfile.id !== hero.id && (
+                <button
+                  onClick={() => startPvP(inspectedProfile.id)}
+                  className="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-extrabold text-xs uppercase tracking-wider cursor-pointer shadow-lg"
+                >
+                  ⚔️ Вызвать на дуэль
+                </button>
+              )}
+              <button
+                onClick={() => setInspectedProfile(null)}
+                className="w-full py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-bold text-xs cursor-pointer"
+              >
+                Закрыть Профиль
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* UNIFIED SETTINGS & TELEGRAM CLOUD MENU MODAL (Declutters the Top Multi-Bar) */}
+      {showSettingsMenuModal && (
+        <div
+          className="fixed inset-0 z-[185] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop"
+          onClick={() => setShowSettingsMenuModal(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-amber-500/40 bg-zinc-950 p-4 space-y-3.5 shadow-2xl animate-modal-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-2.5 border-b border-zinc-800">
+              <div className="flex items-center gap-2">
+                <Wrench className="w-4 h-4 text-amber-400" />
+                <div>
+                  <div className="text-xs font-black uppercase tracking-wider text-amber-300">
+                    Меню Игры и Telegram Cloud
+                  </div>
+                  <div className="text-[10px] text-zinc-400">
+                    ID игрока: <span className="font-mono text-zinc-300">{hero.id}</span>
+                  </div>
+                </div>
+              </div>
+              <button
+                onClick={() => setShowSettingsMenuModal(false)}
+                className="p-1.5 rounded-lg bg-zinc-900 text-zinc-400 hover:text-white border border-zinc-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Telegram CloudStorage Card */}
+            <div className="p-3 rounded-xl border border-emerald-500/40 bg-emerald-950/20 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-extrabold text-emerald-300 flex items-center gap-1.5">
+                  <Cloud className="w-4 h-4 text-emerald-400" />
+                  <span>Сервера Telegram CloudStorage</span>
+                </span>
+                <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-[9px] font-bold text-emerald-200">
+                  {lastSyncedAt ? `Синхр. в ${lastSyncedAt}` : 'Авто-сохранение'}
+                </span>
+              </div>
+              <p className="text-[11px] text-zinc-300 leading-snug">
+                Все ваши вещи, алмазы и уровень героя хранятся напрямую в облаке Telegram.
+              </p>
+              <button
+                onClick={() => {
+                  setShowSettingsMenuModal(false);
+                  setShowCloudSaveModal(true);
+                }}
+                className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold cursor-pointer"
+              >
+                ☁️ Управление Облаком и Код Переноса
+              </button>
+            </div>
+
+            {/* Quick Toggles Grid */}
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                onClick={() => {
+                  const nextMuted = !sfxMuted;
+                  setSfxMuted(nextMuted);
+                  soundEngine.setMuted(nextMuted);
+                }}
+                className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                  sfxMuted
+                    ? 'bg-zinc-900 border-zinc-800 text-zinc-400'
+                    : 'bg-amber-950/40 border-amber-500/40 text-amber-200'
+                }`}
+              >
+                <div className="text-xs font-extrabold flex items-center gap-1.5">
+                  {sfxMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                  <span>{sfxMuted ? 'Звук: ВЫКЛ' : 'Звук: ВКЛ'}</span>
+                </div>
+                <div className="text-[10px] text-zinc-400 mt-0.5">
+                  Боевые эффекты и музыка
+                </div>
+              </button>
+
+              <button
+                onClick={togglePerfMode}
+                className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                  perfMode === 'lite'
+                    ? 'bg-emerald-950/50 border-emerald-500/50 text-emerald-200'
+                    : 'bg-zinc-900 border-amber-500/35 text-amber-200'
+                }`}
+              >
+                <div className="text-xs font-extrabold">
+                  {perfMode === 'lite' ? '⚡ ЭКО 60 FPS' : '✨ Графика УЛЬТРА'}
+                </div>
+                <div className="text-[10px] text-zinc-400 mt-0.5">
+                  {perfMode === 'lite' ? 'Без нагрева телефона' : 'Все свечения активны'}
+                </div>
+              </button>
+
+              <button
+                onClick={() => {
+                  setShowSettingsMenuModal(false);
+                  setShowScreenHelp(true);
+                }}
+                className="p-2.5 rounded-xl border border-sky-500/40 bg-sky-950/30 text-sky-200 text-left cursor-pointer"
+              >
+                <div className="text-xs font-extrabold">❓ Подсказка экрана</div>
+                <div className="text-[10px] text-zinc-400 mt-0.5">
+                  Разбор кнопок ① ② ③
+                </div>
+              </button>
+
+              <button
+                onClick={() => {
+                  setShowSettingsMenuModal(false);
+                  setTutorialStep(0);
+                  setShowTutorialModal(true);
+                }}
+                className="p-2.5 rounded-xl border border-amber-500/40 bg-amber-950/30 text-amber-200 text-left cursor-pointer"
+              >
+                <div className="text-xs font-extrabold">📘 Обучение</div>
+                <div className="text-[10px] text-zinc-400 mt-0.5">
+                  Тактический гайд
+                </div>
+              </button>
+            </div>
+
+            {/* PWA Install */}
+            <PWAInstallButton compact={false} />
+
+            {/* View Mode & Deploy Architecture Switcher */}
+            <div className="pt-2 border-t border-zinc-800 space-y-1.5">
+              <div className="text-[10px] font-bold uppercase text-zinc-400">
+                Режим отображения и Сервер:
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  onClick={() => {
+                    setViewLayout('mobile');
+                    setShowSettingsMenuModal(false);
+                  }}
+                  className={`py-2 rounded-lg text-xs font-bold cursor-pointer border ${
+                    viewLayout === 'mobile'
+                      ? 'bg-amber-400 text-zinc-950 border-amber-300'
+                      : 'bg-zinc-900 text-zinc-300 border-zinc-800'
+                  }`}
+                >
+                  📱 Игра
+                </button>
+                <button
+                  onClick={() => {
+                    setViewLayout('split');
+                    setShowSettingsMenuModal(false);
+                  }}
+                  className={`py-2 rounded-lg text-xs font-bold cursor-pointer border ${
+                    viewLayout === 'split'
+                      ? 'bg-amber-400 text-zinc-950 border-amber-300'
+                      : 'bg-zinc-900 text-zinc-300 border-zinc-800'
+                  }`}
+                >
+                  💻 Сплит
+                </button>
+                <button
+                  onClick={() => {
+                    setViewLayout('architecture');
+                    setShowSettingsMenuModal(false);
+                  }}
+                  className={`py-2 rounded-lg text-xs font-bold cursor-pointer border ${
+                    viewLayout === 'architecture'
+                      ? 'bg-amber-400 text-zinc-950 border-amber-300'
+                      : 'bg-zinc-900 text-zinc-300 border-zinc-800'
+                  }`}
+                >
+                  📂 Сервер/Бот
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
