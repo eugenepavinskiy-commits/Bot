@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: arena-of-legends-rpg
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm run start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: BOT_TOKEN
+        sync: false
+      - key: PUBLIC_WEBAPP_URL
+        sync: false
