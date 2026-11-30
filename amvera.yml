@@ -1,11 +1,11 @@
 meta:
-  environment: docker
+  environment: node
   toolchain:
-    name: docker
-    version: latest
+    name: npm
+    version: 22
 build:
-  dockerfile: Dockerfile
-  skip: false
+  additionalCommands: npm run build
 run:
+  scriptName: server.cjs
   persistenceMount: /data
   containerPort: 3000

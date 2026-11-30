@@ -3,12 +3,13 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "main": "server.cjs",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build",
-    "start": "NODE_ENV=production tsx server.ts",
+    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --define:process.env.NODE_ENV=\"'production'\" --external:vite --outfile=server.cjs",
+    "start": "NODE_ENV=production node server.cjs",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist server.js server.cjs",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
