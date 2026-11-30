@@ -12,13 +12,29 @@ const httpServer = http.createServer(app);
 app.use(express.json({ limit: '50mb' }));
 
 const PORT = Number(process.env.PORT) || 3000;
-const DB_PATH = path.resolve(process.cwd(), 'arena_players_db.json');
+// On Amvera Cloud (amvera.ru), /data is the persistent volume across container rebuilds
+const DATA_DIR = fs.existsSync('/data') ? '/data' : process.cwd();
+const DB_PATH = path.resolve(DATA_DIR, 'arena_players_db.json');
 
-// Railway Healthcheck Endpoint
+let detectedAmveraOrigin = '';
+app.use((req, _res, next) => {
+  const host = req.headers.host;
+  if (
+    host &&
+    !detectedAmveraOrigin &&
+    (host.includes('.amvera.') || host.includes('.onrender.') || host.includes('.koyeb.'))
+  ) {
+    detectedAmveraOrigin = `https://${host}`;
+  }
+  next();
+});
+
+// Amvera / Render / Railway Healthcheck Endpoint
 app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
     service: 'arena-of-legends-tma',
+    storageDir: DATA_DIR,
     uptime: Math.floor(process.uptime()),
     playersCount: Object.keys(playersDb || {}).length,
     timestamp: Date.now(),
@@ -286,7 +302,7 @@ app.get('/api/pvp_opponent/:level', (req, res) => {
 // ============================================================================
 // CO-OP CLAN & CLAN BOSS SIEGE ENGINE
 // ============================================================================
-const CLANS_DB_PATH = path.resolve(process.cwd(), 'arena_clans_db.json');
+const CLANS_DB_PATH = path.resolve(DATA_DIR, 'arena_clans_db.json');
 
 export interface ClanMemberEntry {
   id: string;
@@ -922,7 +938,7 @@ app.post('/api/clan/select-boss', (req, res) => {
 // ============================================================================
 // REAL-TIME CLAN & GLOBAL CHAT ENGINE (WebSockets + Persistent History)
 // ============================================================================
-const GLOBAL_CHAT_DB_PATH = path.resolve(process.cwd(), 'arena_global_chat_db.json');
+const GLOBAL_CHAT_DB_PATH = path.resolve(DATA_DIR, 'arena_global_chat_db.json');
 
 const SEED_GLOBAL_CHAT: ClanChronicleEntry[] = [
   {
@@ -1640,6 +1656,7 @@ app.post('/api/import-github-static', async (req, res) => {
 function resolvePublicWebAppUrl(): string {
   return (
     process.env.PUBLIC_WEBAPP_URL ||
+    detectedAmveraOrigin ||
     process.env.RENDER_EXTERNAL_URL ||
     (process.env.KOYEB_PUBLIC_DOMAIN ? `https://${process.env.KOYEB_PUBLIC_DOMAIN}` : '') ||
     (process.env.SPACE_HOST ? `https://${process.env.SPACE_HOST}` : '') ||

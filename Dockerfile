@@ -2,14 +2,14 @@ FROM node:22-alpine
 
 WORKDIR /app
 
-COPY package*.json ./
-RUN npm install
+COPY package*.json .npmrc* ./
+RUN npm install --legacy-peer-deps
 
 COPY . .
 RUN npm run build
 
 ENV NODE_ENV=production
-ENV PORT=7860
-EXPOSE 3000 7860
+ENV PORT=3000
+EXPOSE 3000
 
 CMD ["npm", "run", "start"]
