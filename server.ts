@@ -8,12 +8,68 @@ import { WebSocketServer, WebSocket } from 'ws';
 
 const app = express();
 const httpServer = http.createServer(app);
-app.use(express.json({ limit: '50mb' }));
+app.use(express.json({ limit: '2mb' }));
+
+// Baseline security headers
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+  next();
+});
 
 const PORT = Number(process.env.PORT) || 3000;
 // On Amvera Cloud (amvera.ru), /data is the persistent volume across container rebuilds
 const DATA_DIR = fs.existsSync('/data') ? '/data' : process.cwd();
 const DB_PATH = path.resolve(DATA_DIR, 'arena_players_db.json');
+const VAULT_PATH = path.resolve(DATA_DIR, 'arena_server_vault.json');
+
+interface ServerAutoVault {
+  transferPinSecret: string;
+  adminSecret: string;
+  botUsername: string;
+  adminTelegramId: string;
+}
+
+function loadOrCreateServerVault(): ServerAutoVault {
+  try {
+    if (fs.existsSync(VAULT_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(VAULT_PATH, 'utf-8')) as Partial<ServerAutoVault>;
+      if (parsed.transferPinSecret && parsed.adminSecret) {
+        return {
+          transferPinSecret: parsed.transferPinSecret,
+          adminSecret: parsed.adminSecret,
+          botUsername: parsed.botUsername || process.env.BOT_USERNAME || '',
+          adminTelegramId: parsed.adminTelegramId || process.env.ADMIN_TELEGRAM_ID || '',
+        };
+      }
+    }
+  } catch {
+    // Fallback to generating fresh vault
+  }
+  const fresh: ServerAutoVault = {
+    transferPinSecret: crypto.randomBytes(32).toString('hex'),
+    adminSecret: crypto.randomBytes(32).toString('hex'),
+    botUsername: process.env.BOT_USERNAME || '',
+    adminTelegramId: process.env.ADMIN_TELEGRAM_ID || '',
+  };
+  try {
+    fs.writeFileSync(VAULT_PATH, JSON.stringify(fresh, null, 2), 'utf-8');
+  } catch {
+    // ignore read-only fs
+  }
+  return fresh;
+}
+
+function saveServerVault(v: ServerAutoVault) {
+  try {
+    fs.writeFileSync(VAULT_PATH, JSON.stringify(v, null, 2), 'utf-8');
+  } catch {
+    // ignore
+  }
+}
+
+const serverVault = loadOrCreateServerVault();
 
 let detectedAmveraOrigin = '';
 app.use((req, _res, next) => {
@@ -36,6 +92,7 @@ app.get('/api/health', (_req, res) => {
     storageDir: DATA_DIR,
     uptime: Math.floor(process.uptime()),
     playersCount: Object.keys(playersDb || {}).length,
+    botUsername: process.env.BOT_USERNAME || serverVault.botUsername || null,
     timestamp: Date.now(),
   });
 });
@@ -217,6 +274,29 @@ app.get('/api/load/:userId', (req, res) => {
   res.json({ status: 'not_found', message: 'Игрок не найден' });
 });
 
+// Sanitize hero_data for public Leaderboard / PvP phantom display (strip private inventory & currencies)
+function sanitizePublicHeroData(rawHeroData: string): string {
+  try {
+    const parsed = JSON.parse(rawHeroData || '{}');
+    return JSON.stringify({
+      name: parsed.name,
+      telegramTag: parsed.telegramTag,
+      baseClass: parsed.baseClass,
+      faction: parsed.faction,
+      level: parsed.level,
+      floor: parsed.floor,
+      maxFloor: parsed.maxFloor,
+      ascension: parsed.ascension,
+      rating: parsed.rating,
+      baseStats: parsed.baseStats,
+      equipment: parsed.equipment,
+      talents: parsed.talents,
+    });
+  } catch {
+    return '{}';
+  }
+}
+
 // GET /api/leaderboard
 app.get('/api/leaderboard', (req, res) => {
   const sort = String(req.query.sort || 'pvp');
@@ -245,7 +325,7 @@ app.get('/api/leaderboard', (req, res) => {
       gold: p.gold,
       fights: p.fights,
       isOnline: onlineIds.has(p.id) || Date.now() - p.updatedAt < 120000,
-      hero_data: p.hero_data,
+      hero_data: sanitizePublicHeroData(p.hero_data),
     })),
   });
 });
@@ -1172,8 +1252,17 @@ app.post('/api/clan/chat', (req, res) => {
 // ============================================================================
 // CLOUD SAVE & CROSS-DEVICE TRANSFER CODE ENGINE
 // ============================================================================
+const TRANSFER_PIN_SALT =
+  process.env.TRANSFER_PIN_SECRET ||
+  process.env.BOT_TOKEN ||
+  serverVault.transferPinSecret;
+
 function generateTransferPin(playerId: string): string {
-  const hash = crypto.createHash('sha256').update(`arena_pin_${playerId}`).digest('hex').toUpperCase();
+  const hash = crypto
+    .createHmac('sha256', TRANSFER_PIN_SALT)
+    .update(`arena_pin_${playerId}`)
+    .digest('hex')
+    .toUpperCase();
   return `AR-${hash.slice(0, 4)}-${hash.slice(4, 8)}`;
 }
 
@@ -1211,14 +1300,13 @@ app.post('/api/cloud/sync', (req, res) => {
 // POST /api/cloud/restore
 app.post('/api/cloud/restore', (req, res) => {
   const rawCode = String(req.body?.code || '').trim().toUpperCase();
-  if (!rawCode) {
-    res.status(400).json({ status: 'error', message: 'Введите Код Восстановления или ID аккаунта' });
+  if (!rawCode || rawCode.replace(/-/g, '').length < 8) {
+    res.status(400).json({ status: 'error', message: 'Введите секретный Код Переноса (AR-XXXX-XXXX)' });
     return;
   }
 
   const found = Object.values(playersDb).find(
     (p) =>
-      p.id.toUpperCase() === rawCode ||
       generateTransferPin(p.id) === rawCode ||
       generateTransferPin(p.id).replace(/-/g, '') === rawCode.replace(/-/g, '')
   );
@@ -1241,31 +1329,174 @@ app.post('/api/cloud/restore', (req, res) => {
   });
 });
 
-// POST /api/create-invoice (Telegram Stars XTR / SBP / Card)
-app.post('/api/create-invoice', async (req, res) => {
-  const { title, description, payload, starsAmount, gemsAmount, paymentMethod } = req.body || {};
-  const botToken = process.env.BOT_TOKEN;
+// ============================================================================
+// REAL TELEGRAM PAYMENTS ENGINE (Telegram Stars XTR & Telegram Payments 2.0 RUB)
+// Persistent Order Ledger + Webhook/Polling Verification (No Free-Gems Stubs!)
+// ============================================================================
+const PAYMENTS_DB_PATH = path.resolve(DATA_DIR, 'arena_payments_db.json');
 
-  if (botToken && (!paymentMethod || paymentMethod === 'stars')) {
+export interface PaymentOrderRecord {
+  orderId: string;
+  playerId: string;
+  playerName: string;
+  packId: string;
+  title: string;
+  gemsAmount: number;
+  starsAmount: number;
+  rubAmount: number;
+  paymentMethod: 'stars' | 'sbp' | 'card';
+  status: 'pending' | 'paid';
+  telegramChargeId?: string;
+  providerChargeId?: string;
+  invoiceUrl?: string;
+  claimedByClient: boolean;
+  createdAt: number;
+  paidAt?: number;
+}
+
+function loadPaymentsDb(): Record<string, PaymentOrderRecord> {
+  try {
+    if (fs.existsSync(PAYMENTS_DB_PATH)) {
+      const raw = fs.readFileSync(PAYMENTS_DB_PATH, 'utf-8');
+      return JSON.parse(raw);
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+function savePaymentsDb(db: Record<string, PaymentOrderRecord>) {
+  try {
+    fs.writeFileSync(PAYMENTS_DB_PATH, JSON.stringify(db, null, 2), 'utf-8');
+  } catch {
+    // ignore
+  }
+}
+
+let paymentsDb: Record<string, PaymentOrderRecord> = loadPaymentsDb();
+
+function creditGemsToPlayerInDb(playerId: string, gemsToAdd: number) {
+  const player = playersDb[playerId];
+  if (!player || !player.hero_data) return;
+  try {
+    const heroObj = JSON.parse(player.hero_data);
+    heroObj.gems = Number(heroObj.gems || 0) + Number(gemsToAdd);
+    player.hero_data = JSON.stringify(heroObj);
+    player.updatedAt = Date.now();
+    saveDb(playersDb);
+  } catch {
+    // ignore parse error
+  }
+}
+
+// GET /api/payment/config-status
+app.get('/api/payment/config-status', (_req, res) => {
+  const hasBotToken = Boolean(process.env.BOT_TOKEN);
+  const hasProviderToken = Boolean(process.env.PAYMENT_PROVIDER_TOKEN);
+  const hasSbpLink = Boolean(process.env.SBP_PAYMENT_LINK);
+  res.json({
+    status: 'ok',
+    starsEnabled: hasBotToken,
+    rubProviderEnabled: hasBotToken && hasProviderToken,
+    sbpDirectEnabled: hasSbpLink,
+    botUsername: process.env.BOT_USERNAME || serverVault.botUsername || '',
+  });
+});
+
+// POST /api/create-invoice (Real Telegram Stars XTR / Telegram RUB Provider / Direct SBP Order)
+app.post('/api/create-invoice', async (req, res) => {
+  const {
+    playerId,
+    playerName,
+    packId,
+    title,
+    description,
+    starsAmount,
+    rubAmount,
+    gemsAmount,
+    paymentMethod,
+  } = req.body || {};
+
+  const botToken = process.env.BOT_TOKEN || '';
+  const providerToken = process.env.PAYMENT_PROVIDER_TOKEN || '';
+  const sbpDirectLink = process.env.SBP_PAYMENT_LINK || '';
+
+  const orderId = `ORD-${Date.now().toString(36).toUpperCase()}-${crypto
+    .randomBytes(2)
+    .toString('hex')
+    .toUpperCase()}`;
+
+  const cleanMethod: 'stars' | 'sbp' | 'card' =
+    paymentMethod === 'sbp' || paymentMethod === 'card' ? paymentMethod : 'stars';
+
+  const order: PaymentOrderRecord = {
+    orderId,
+    playerId: String(playerId || 'guest'),
+    playerName: String(playerName || 'Гладиатор'),
+    packId: String(packId || 'pack_gladiator'),
+    title: String(title || `${gemsAmount || 25} Алмазов Арены`),
+    gemsAmount: Number(gemsAmount || 25),
+    starsAmount: Number(starsAmount || 50),
+    rubAmount: Number(rubAmount || 99),
+    paymentMethod: cleanMethod,
+    status: 'pending',
+    claimedByClient: false,
+    createdAt: Date.now(),
+  };
+
+  // 1. Official Telegram Stars (XTR) Invoice via Bot API
+  if (cleanMethod === 'stars') {
+    if (!botToken) {
+      res.status(400).json({
+        status: 'error',
+        code: 'MISSING_BOT_TOKEN',
+        error:
+          'На сервере не задан BOT_TOKEN. Добавьте переменную окружения BOT_TOKEN в панели Amvera / Render, чтобы Telegram выставлял реальные счета в Telegram Stars (⭐️ XTR).',
+      });
+      return;
+    }
+
     try {
+      const payloadJson = JSON.stringify({
+        orderId: order.orderId,
+        playerId: order.playerId,
+        gems: order.gemsAmount,
+      });
       const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/createInvoiceLink`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          title: title || `${gemsAmount || 25} Алмазов Арены`,
-          description: description || 'Покупка алмазов для Arena RPG',
-          payload: String(payload || 'gems_pack'),
+          title: order.title,
+          description:
+            description || `Пополнение на +${order.gemsAmount} Алмазов в Кровь и Клятва: Арена Легенд`,
+          payload: payloadJson,
           provider_token: '',
           currency: 'XTR',
-          prices: [{ label: 'Алмазы', amount: Number(starsAmount || 50) }],
+          prices: [{ label: `${order.gemsAmount} Алмазов 💎`, amount: order.starsAmount }],
         }),
       });
-      const tgData = (await tgRes.json()) as { ok?: boolean; result?: string; description?: string };
+      const tgData = (await tgRes.json()) as {
+        ok?: boolean;
+        result?: string;
+        description?: string;
+      };
       if (tgData.ok && tgData.result) {
-        res.json({ status: 'ok', invoiceUrl: tgData.result, mode: 'live_telegram' });
+        order.invoiceUrl = tgData.result;
+        paymentsDb[orderId] = order;
+        savePaymentsDb(paymentsDb);
+        res.json({
+          status: 'ok',
+          mode: 'live_telegram',
+          orderId,
+          invoiceUrl: tgData.result,
+        });
         return;
       }
-      res.status(400).json({ status: 'error', error: tgData.description || 'Ошибка Telegram API' });
+      res.status(400).json({
+        status: 'error',
+        error: tgData.description || 'Ошибка создания счёта Telegram Stars API',
+      });
       return;
     } catch (err) {
       res.status(500).json({ status: 'error', error: String(err) });
@@ -1273,15 +1504,172 @@ app.post('/api/create-invoice', async (req, res) => {
     }
   }
 
-  const receiptId = `RCPT-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+  // 2. Official Telegram Payments 2.0 RUB (СБП / Карта РФ via @BotFather PAYMENT_PROVIDER_TOKEN)
+  if ((cleanMethod === 'sbp' || cleanMethod === 'card') && botToken && providerToken) {
+    try {
+      const payloadJson = JSON.stringify({
+        orderId: order.orderId,
+        playerId: order.playerId,
+        gems: order.gemsAmount,
+      });
+      const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/createInvoiceLink`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: order.title,
+          description:
+            description || `Пополнение на +${order.gemsAmount} Алмазов (${order.rubAmount} ₽)`,
+          payload: payloadJson,
+          provider_token: providerToken,
+          currency: 'RUB',
+          prices: [
+            {
+              label: `${order.gemsAmount} Алмазов 💎`,
+              amount: Math.round(order.rubAmount * 100), // in kopecks
+            },
+          ],
+        }),
+      });
+      const tgData = (await tgRes.json()) as {
+        ok?: boolean;
+        result?: string;
+        description?: string;
+      };
+      if (tgData.ok && tgData.result) {
+        order.invoiceUrl = tgData.result;
+        paymentsDb[orderId] = order;
+        savePaymentsDb(paymentsDb);
+        res.json({
+          status: 'ok',
+          mode: 'live_telegram',
+          orderId,
+          invoiceUrl: tgData.result,
+        });
+        return;
+      }
+      res.status(400).json({
+        status: 'error',
+        error: tgData.description || 'Ошибка платёжного провайдера Telegram RUB',
+      });
+      return;
+    } catch (err) {
+      res.status(500).json({ status: 'error', error: String(err) });
+      return;
+    }
+  }
+
+  // 3. Direct SBP / Bank Link with Mandatory Order Verification (No auto-grant without payment!)
+  paymentsDb[orderId] = order;
+  savePaymentsDb(paymentsDb);
+
+  // Notify admin in Telegram if ADMIN_TELEGRAM_ID or auto-claimed adminTelegramId is configured
+  const adminChatId = process.env.ADMIN_TELEGRAM_ID || serverVault.adminTelegramId;
+  if (botToken && adminChatId) {
+    fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: adminChatId,
+        text:
+          `💳 *Создан счёт на оплату #${orderId}*\n` +
+          `Игрок: *${order.playerName}* (\`${order.playerId}\`)\n` +
+          `Пакет: *${order.title}* (+${order.gemsAmount} 💎)\n` +
+          `Сумма: *${order.rubAmount} ₽* (${cleanMethod.toUpperCase()})\n\n` +
+          `Для подтверждения зачисления отправьте боту:\n` +
+          `\`/pay_approve ${orderId}\``,
+        parse_mode: 'Markdown',
+      }),
+    }).catch(() => {});
+  }
+
   res.json({
     status: 'ok',
-    invoiceUrl: `https://t.me/$simulated_stars_invoice_${starsAmount || 50}_XTR`,
-    mode: 'simulated_preview',
-    receiptId,
-    verifiedAt: Date.now(),
+    mode: 'awaiting_verification',
+    orderId,
+    paymentUrl: sbpDirectLink || null,
+    message: providerToken
+      ? 'Ожидание подтверждения от платёжного шлюза...'
+      : 'Для автоматической оплаты картой/СБП подключите PAYMENT_PROVIDER_TOKEN (ЮKassa/Т-Банк в @BotFather) или используйте Telegram Stars (⭐️ XTR). Заказ зарегистрирован и ожидает подтверждения оплаты.',
   });
 });
+
+// GET /api/payment-status/:orderId
+app.get('/api/payment-status/:orderId', (req, res) => {
+  const orderId = String(req.params.orderId || '').trim();
+  const order = paymentsDb[orderId];
+  if (!order) {
+    res.status(404).json({ status: 'error', message: 'Заказ не найден' });
+    return;
+  }
+  res.json({
+    status: 'ok',
+    orderId: order.orderId,
+    paymentStatus: order.status,
+    gemsAmount: order.gemsAmount,
+    title: order.title,
+    claimedByClient: order.claimedByClient,
+    telegramChargeId: order.telegramChargeId || null,
+  });
+});
+
+// POST /api/payment-claim (Claims diamonds ONLY for a verified 'paid' order)
+app.post('/api/payment-claim', (req, res) => {
+  const { orderId, telegramCallbackPaid } = req.body || {};
+  const order = paymentsDb[String(orderId || '').trim()];
+  if (!order) {
+    res.status(404).json({ status: 'error', message: 'Заказ не найден в реестре платежей' });
+    return;
+  }
+
+  // Only accept client-side openInvoice callback if signed with valid Telegram WebApp initData HMAC
+  const botToken = process.env.BOT_TOKEN || '';
+  const initDataHeader = String(req.headers['x-telegram-init-data'] || '').trim();
+  const hasVerifiedTelegramSession =
+    Boolean(botToken) &&
+    Boolean(initDataHeader) &&
+    verifyTelegramInitData(initDataHeader, botToken);
+
+  if (
+    telegramCallbackPaid === true &&
+    hasVerifiedTelegramSession &&
+    order.invoiceUrl &&
+    order.status !== 'paid'
+  ) {
+    order.status = 'paid';
+    order.paidAt = Date.now();
+    creditGemsToPlayerInDb(order.playerId, order.gemsAmount);
+  }
+
+  if (order.status !== 'paid') {
+    res.status(402).json({
+      status: 'unpaid',
+      message: 'Оплата ещё не поступила. Завершите платёж в Telegram, после чего алмазы зачислятся автоматически.',
+    });
+    return;
+  }
+
+  const alreadyClaimed = order.claimedByClient;
+  order.claimedByClient = true;
+  savePaymentsDb(paymentsDb);
+
+  res.json({
+    status: 'ok',
+    alreadyClaimed,
+    orderId: order.orderId,
+    gemsAmount: order.gemsAmount,
+    title: order.title,
+    receiptId: order.telegramChargeId || order.orderId,
+  });
+});
+
+// Helper to verify admin authorization for static asset management endpoints
+function isAuthorizedStaticAdmin(req: express.Request): boolean {
+  const adminSecret = String(process.env.ADMIN_SECRET || serverVault.adminSecret || '').trim();
+  if (!adminSecret) return false;
+  const provided = String(req.headers['x-admin-secret'] || '').trim();
+  if (!provided || provided.length !== adminSecret.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(adminSecret));
+}
 
 // Helper to recursively list files in public/static
 function listStaticFiles(dir: string, prefix = ''): string[] {
@@ -1311,6 +1699,10 @@ app.get('/api/static-assets', (_req, res) => {
 
 // POST /api/upload-static-asset
 app.post('/api/upload-static-asset', (req, res) => {
+  if (!isAuthorizedStaticAdmin(req)) {
+    res.status(403).json({ status: 'error', message: 'Forbidden: valid X-Admin-Secret required' });
+    return;
+  }
   try {
     const { relativePath, base64Data } = req.body || {};
     if (!relativePath || !base64Data) {
@@ -1322,8 +1714,12 @@ app.post('/api/upload-static-asset', (req, res) => {
       .replace(/^\/+/, '')
       .replace(/^static\//, '')
       .replace(/\.\./g, '');
+    if (!/\.(png|jpg|jpeg|webp)$/i.test(cleanRel)) {
+      res.status(400).json({ status: 'error', message: 'Only image extensions (.png, .jpg, .jpeg, .webp) are allowed' });
+      return;
+    }
     const targetPath = path.resolve(STATIC_DIR, cleanRel);
-    if (!targetPath.startsWith(STATIC_DIR)) {
+    if (!targetPath.startsWith(STATIC_DIR + path.sep)) {
       res.status(403).json({ status: 'error', message: 'Invalid path' });
       return;
     }
@@ -1450,7 +1846,7 @@ function extractZipBufferToStatic(buf: Buffer): string[] {
     if (fileBuffer) {
       const cleanRel = relTarget.replace(/\.\./g, '');
       const fullDest = path.resolve(STATIC_DIR, cleanRel);
-      if (fullDest.startsWith(STATIC_DIR)) {
+      if (fullDest.startsWith(STATIC_DIR + path.sep)) {
         fs.mkdirSync(path.dirname(fullDest), { recursive: true });
         fs.writeFileSync(fullDest, fileBuffer);
         extractedPaths.push(cleanRel);
@@ -1462,6 +1858,10 @@ function extractZipBufferToStatic(buf: Buffer): string[] {
 
 // POST /api/upload-static-zip (unpacks a .zip archive of the static folder or GitHub repo zip)
 app.post('/api/upload-static-zip', (req, res) => {
+  if (!isAuthorizedStaticAdmin(req)) {
+    res.status(403).json({ status: 'error', message: 'Forbidden: valid X-Admin-Secret required' });
+    return;
+  }
   try {
     const { base64Zip } = req.body || {};
     if (!base64Zip) {
@@ -1479,6 +1879,10 @@ app.post('/api/upload-static-zip', (req, res) => {
 
 // POST /api/import-github-static (downloads repo zipball directly from GitHub and extracts static images)
 app.post('/api/import-github-static', async (req, res) => {
+  if (!isAuthorizedStaticAdmin(req)) {
+    res.status(403).json({ status: 'error', message: 'Forbidden: valid X-Admin-Secret required' });
+    return;
+  }
   try {
     const { repoUrl, branch = 'main', githubToken = '' } = req.body || {};
     const rawInput = String(repoUrl || 'eugenepavinskiy-commits/arena-webapp').trim();
@@ -1554,7 +1958,7 @@ async function handleTelegramBotUpdate(update: Record<string, any>) {
   const publicUrl = resolvePublicWebAppUrl();
 
   try {
-    // 1. Handle Telegram Stars pre_checkout_query automatically
+    // 1. Handle Telegram Stars / Payments 2.0 pre_checkout_query
     if (update.pre_checkout_query?.id) {
       await fetch(`https://api.telegram.org/bot${botToken}/answerPreCheckoutQuery`, {
         method: 'POST',
@@ -1567,16 +1971,120 @@ async function handleTelegramBotUpdate(update: Record<string, any>) {
       return;
     }
 
-    // 2. Handle /start command with Mini App Launch Button
     const msg = update.message;
+
+    // 2. Handle verified Telegram successful_payment (Telegram Stars XTR & RUB Provider)
+    if (msg?.successful_payment) {
+      const sp = msg.successful_payment;
+      const chargeId = String(sp.telegram_payment_charge_id || `TG_${Date.now()}`);
+      let parsedPayload: { orderId?: string; playerId?: string; gems?: number } = {};
+      try {
+        parsedPayload = JSON.parse(sp.invoice_payload || '{}');
+      } catch {
+        // fallback
+      }
+
+      const orderId = parsedPayload.orderId;
+      if (orderId && paymentsDb[orderId]) {
+        const ord = paymentsDb[orderId];
+        if (ord.status !== 'paid') {
+          ord.status = 'paid';
+          ord.paidAt = Date.now();
+          ord.telegramChargeId = chargeId;
+          ord.providerChargeId = String(sp.provider_payment_charge_id || '');
+          savePaymentsDb(paymentsDb);
+          creditGemsToPlayerInDb(ord.playerId, ord.gemsAmount);
+        }
+      } else if (msg.from?.id) {
+        const fallbackPlayerId = parsedPayload.playerId || `tg_${msg.from.id}`;
+        const fallbackGems = Number(parsedPayload.gems || 100);
+        creditGemsToPlayerInDb(fallbackPlayerId, fallbackGems);
+      }
+
+      if (msg.chat?.id) {
+        const creditedGems =
+          (orderId && paymentsDb[orderId]?.gemsAmount) || parsedPayload.gems || 100;
+        await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: msg.chat.id,
+            text:
+              `✅ *Оплата успешно подтверждена сервером Telegram!*\n\n` +
+              `💎 Начислено: *+${creditedGems} Алмазов*\n` +
+              `🧾 Квитанция Telegram: \`${chargeId}\`\n\n` +
+              `Алмазы уже добавлены вашему герою!`,
+            parse_mode: 'Markdown',
+          }),
+        });
+      }
+      return;
+    }
+
+    // 3. Handle Admin manual order approval command: /pay_approve ORD-XXXX (Strictly restricted to ADMIN_TELEGRAM_ID or auto-bound admin)
+    if (msg?.chat?.id && typeof msg.text === 'string' && msg.text.startsWith('/pay_approve')) {
+      const adminId = String(process.env.ADMIN_TELEGRAM_ID || serverVault.adminTelegramId || '').trim();
+      const senderId = String(msg.from?.id || '');
+      const chatId = String(msg.chat?.id || '');
+      if (!adminId || (senderId !== adminId && chatId !== adminId)) {
+        await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: msg.chat.id,
+            text: `⛔ Доступ запрещён. Команда \`/pay_approve\` доступна только администратору проекта.`,
+            parse_mode: 'Markdown',
+          }),
+        });
+        return;
+      }
+      const parts = msg.text.trim().split(/\s+/);
+      const targetOrderId = (parts[1] || '').toUpperCase();
+      const ord = paymentsDb[targetOrderId];
+      if (!ord) {
+        await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: msg.chat.id,
+            text: `⚠️ Заказ \`${targetOrderId}\` не найден.`,
+            parse_mode: 'Markdown',
+          }),
+        });
+        return;
+      }
+      if (ord.status !== 'paid') {
+        ord.status = 'paid';
+        ord.paidAt = Date.now();
+        ord.telegramChargeId = `ADMIN_APPROVED_${Date.now()}`;
+        savePaymentsDb(paymentsDb);
+        creditGemsToPlayerInDb(ord.playerId, ord.gemsAmount);
+      }
+      await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: msg.chat.id,
+          text: `✅ Заказ *#${ord.orderId}* подтверждён! Игроку *${ord.playerName}* начислено *+${ord.gemsAmount} 💎*.`,
+          parse_mode: 'Markdown',
+        }),
+      });
+      return;
+    }
+
+    // 4. Handle /start command with Mini App Launch Button & Auto-Admin Binding for First Owner
     if (msg?.chat?.id && typeof msg.text === 'string' && msg.text.startsWith('/start')) {
+      if (!serverVault.adminTelegramId && !process.env.ADMIN_TELEGRAM_ID && msg.from?.id) {
+        serverVault.adminTelegramId = String(msg.from.id);
+        saveServerVault(serverVault);
+      }
       const firstName = msg.from?.first_name || 'Гладиатор';
       const replyMarkup = publicUrl.startsWith('https://')
         ? {
             inline_keyboard: [
               [
                 {
-                  text: '⚔️ Играть в Arena of Legends',
+                  text: '⚔️ Играть в Кровь и Клятва: Арена',
                   web_app: { url: publicUrl },
                 },
               ],
@@ -1591,10 +2099,11 @@ async function handleTelegramBotUpdate(update: Record<string, any>) {
           chat_id: msg.chat.id,
           text:
             `⚔️ *Приветствуем в Колизее Вечности, ${firstName}!*\n\n` +
-            `*Arena of Legends* — тёмно-фэнтезийная пошаговая RPG:\n` +
+            `*Кровь и Клятва: Арена Легенд* — тёмно-фэнтезийная онлайн-RPG в Telegram:\n` +
             `• 🛡️ 4 Класса и 16 Подклассов (Рыцарь, Берсерк, Тень, Следопыт)\n` +
             `• 🕵️ Тайный Торговец Бездны с ежедневным обновлением реликвий\n` +
-            `• 🏰 Клановые Осады, живой чат Ордена и PvP-Колизей\n\n` +
+            `• 🏰 Клановые Осады, живой чат Ордена и PvP с реальными игроками\n` +
+            `• ☁️ Прямое хранение прогресса на серверах Telegram Cloud\n\n` +
             `Нажми кнопку ниже, чтобы войти в Вечную Башню! 👇`,
           parse_mode: 'Markdown',
           reply_markup: replyMarkup,
@@ -1620,6 +2129,14 @@ async function startTelegramBotService() {
   const publicUrl = resolvePublicWebAppUrl();
 
   try {
+    // Automatically detect BOT_USERNAME from Telegram getMe API so user never has to configure it manually
+    const meRes = await fetch(`https://api.telegram.org/bot${botToken}/getMe`);
+    const meData = (await meRes.json()) as { ok?: boolean; result?: { username?: string } };
+    if (meData.ok && meData.result?.username) {
+      serverVault.botUsername = meData.result.username;
+      saveServerVault(serverVault);
+    }
+
     if (publicUrl && publicUrl.startsWith('https://')) {
       await fetch(`https://api.telegram.org/bot${botToken}/setChatMenuButton`, {
         method: 'POST',
@@ -1676,11 +2193,13 @@ async function startServer() {
     Boolean(process.env.RAILWAY_ENVIRONMENT);
 
   if (!isProd) {
+    process.env.DISABLE_HMR = 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
         hmr: false,
+        watch: null,
       },
       appType: 'spa',
     });

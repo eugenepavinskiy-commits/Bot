@@ -2,13 +2,77 @@
 <html lang="ru" class="dark">
   <head>
     <meta charset="UTF-8" />
+    <script>
+      (function () {
+        var NativeWS = window.WebSocket;
+        if (NativeWS) {
+          var PatchedWS = function (url, protocols) {
+            var isViteHmr =
+              protocols === 'vite-hmr' ||
+              (Array.isArray(protocols) && protocols.indexOf('vite-hmr') !== -1) ||
+              (typeof url === 'string' && url.indexOf('token=') !== -1 && url.indexOf('/ws/clan') === -1);
+            if (isViteHmr) {
+              return {
+                url: url,
+                readyState: 1,
+                protocol: 'vite-hmr',
+                 extensions: '',
+                bufferedAmount: 0,
+                binaryType: 'blob',
+                 send: function () {},
+                close: function () {},
+                addEventListener: function () {},
+                removeEventListener: function () {},
+                dispatchEvent: function () { return true; }
+              };
+            }
+            return protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
+          };
+          PatchedWS.prototype = NativeWS.prototype;
+          PatchedWS.CONNECTING = NativeWS.CONNECTING;
+          PatchedWS.OPEN = NativeWS.OPEN;
+          PatchedWS.CLOSING = NativeWS.CLOSING;
+          PatchedWS.CLOSED = NativeWS.CLOSED;
+          window.WebSocket = PatchedWS;
+        }
+        window.addEventListener('unhandledrejection', function (e) {
+          if (e && e.reason && String(e.reason.message || e.reason).indexOf('WebSocket') !== -1) {
+            e.preventDefault();
+          }
+        });
+      })();
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Arena of Legends — RPG WebApp Preview</title>
     <meta name="description" content="Интерактивный превью-симулятор и полная игровая версия Telegram Mini App «Arena RPG: Гладиаторские Легенды» с пошаговыми боями, древом талантов, кузницей, рейдами и PvP-ареной." />
     <meta property="og:title" content="Arena of Legends — RPG WebApp Preview" />
     <meta property="og:description" content="Интерактивный превью-симулятор и полная игровая версия Telegram Mini App «Arena RPG: Гладиаторские Легенды» с пошаговыми боями, древом талантов, кузницей, рейдами и PvP-ареной." />
     <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Кровь и Клятва: Арена Легенд" />
+    <meta property="og:image" content="/og-promo-banner.jpg" />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="720" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Arena of Legends — RPG WebApp Preview" />
+    <meta name="twitter:description" content="Интерактивный превью-симулятор и полная игровая версия Telegram Mini App «Arena RPG: Гладиаторские Легенды» с пошаговыми боями, древом талантов, кузницей, рейдами и PvP-ареной." />
+    <meta name="twitter:image" content="/og-promo-banner.jpg" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "VideoGame",
+        "name": "Кровь и Клятва: Арена Легенд",
+        "applicationCategory": "GameApplication",
+        "operatingSystem": "Telegram Mini App, iOS, Android, Web",
+        "genre": ["Role-Playing Game", "Tactical Turn-Based RPG", "Multiplayer PvP"],
+        "image": "/og-promo-banner.jpg",
+        "description": "Тёмно-фэнтезийная пошаговая онлайн-RPG в Telegram: 4 класса, 16 подклассов, Тайный Торговец Бездны, клановые осады и PvP-Колизей.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "RUB"
+        }
+      }
+    </script>
     <meta name="theme-color" content="#09090b" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />

@@ -57,16 +57,17 @@ import {
   RARITY_COLORS,
   registerUploadedStaticFiles,
 } from './components/GameArtwork';
-import { TelegramDeployCenter } from './components/TelegramDeployCenter';
 import { PWAInstallButton, OfflineIndicator } from './components/PWAInstall';
 import {
   LiveClanChatDrawer,
   CloudSaveModal,
   PaymentGatewayModal,
+  AdPromoAndAnalyticsModal,
 } from './components/ClanChatModal';
 import { soundEngine } from './utils/sound';
 import {
   getRealPlayerIdentity,
+  bindTelegramTagToHeroName,
   saveToTelegramCloudServers,
   loadFromTelegramCloudServers,
   getTelegramCloudStorage,
@@ -88,9 +89,6 @@ import {
   RotateCcw,
   ChevronLeft,
   ChevronRight,
-  Code2,
-  Smartphone,
-  Maximize2,
   Wrench,
   Check,
   X,
@@ -234,6 +232,7 @@ interface HeroState {
   clanDamageTotal?: number;
   claimedClanChests?: string[];
   clanTalents?: Record<string, number>;
+  telegramTag?: string;
 }
 
 const getTelegramUser = () => {
@@ -241,6 +240,7 @@ const getTelegramUser = () => {
   return {
     id: real.id,
     name: real.name,
+    telegramTag: real.telegramTag,
     isTelegramNative: real.isTelegramNative,
   };
 };
@@ -248,6 +248,7 @@ const getTelegramUser = () => {
 const DEFAULT_HERO: HeroState = {
   id: getTelegramUser().id,
   name: getTelegramUser().name,
+  telegramTag: getTelegramUser().telegramTag,
   rating: 1000,
   level: 1,
   floor: 1,
@@ -406,6 +407,7 @@ export default function App() {
           ...parsedHero,
           id: resolvedId,
           name: resolvedName,
+          telegramTag: parsedHero.telegramTag || realIdentity.telegramTag,
         };
       }
     } catch {
@@ -415,6 +417,7 @@ export default function App() {
       ...DEFAULT_HERO,
       id: realIdentity.id,
       name: realIdentity.name,
+      telegramTag: realIdentity.telegramTag,
     };
   });
 
@@ -448,8 +451,43 @@ export default function App() {
     useState<LeaderboardEntry[]>(MOCK_LEADERBOARD);
   const [inspectedProfile, setInspectedProfile] = useState<LeaderboardEntry | null>(null);
 
-  // Co-Op Clan & Clan Boss Siege states
-  const [clansList, setClansList] = useState<ClanData[]>([]);
+  // Co-Op Clan & Clan Boss Siege states (pre-seeded so Clan tabs are always interactive)
+  const [clansList, setClansList] = useState<ClanData[]>(() => [
+    {
+      id: 'clan_crimson_dawn',
+      name: 'Орден Багрового Заката',
+      tag: 'DAWN',
+      icon: '🦅',
+      bannerColor: '#e11d48',
+      faction: 'alliance',
+      doctrine: 'vanguard',
+      crestId: 'crest_crimson',
+      motto: 'Кровью и сталью мы расколем небеса Бездны!',
+      level: 5,
+      exp: 1850,
+      expNext: 3000,
+      treasuryGold: 64500,
+      activeBoss: {
+        bossId: CLAN_BOSSES[0].id,
+        name: CLAN_BOSSES[0].name,
+        imgId: CLAN_BOSSES[0].imgId,
+        stageTier: CLAN_BOSSES[0].stageTier,
+        hp: CLAN_BOSSES[0].maxHp,
+        maxHp: CLAN_BOSSES[0].maxHp,
+        defeatedCount: 0,
+      },
+      members: [],
+      chronicles: [
+        {
+          id: 'ch_init',
+          author: 'Система',
+          text: 'Добро пожаловать в Цитадель Ордена! Создайте свой клан или вступите в существующий.',
+          type: 'system',
+          timestamp: Date.now(),
+        },
+      ],
+    },
+  ]);
   const [clanTab, setClanTab] = useState<
     'bosses' | 'events' | 'talents' | 'citadel' | 'armory' | 'analysis'
   >('bosses');
@@ -697,6 +735,10 @@ export default function App() {
   const [showCloudSaveModal, setShowCloudSaveModal] = useState<boolean>(false);
   const [showPaymentGatewayModal, setShowPaymentGatewayModal] = useState<boolean>(false);
   const [showSettingsMenuModal, setShowSettingsMenuModal] = useState<boolean>(false);
+  const [showAdPromoModal, setShowAdPromoModal] = useState<boolean>(false);
+  const [showTagBindModal, setShowTagBindModal] = useState<boolean>(false);
+  const [tagBindInput, setTagBindInput] = useState<string>(() => hero.telegramTag || hero.name || '');
+  const [tagBindMode, setTagBindMode] = useState<'tag_only' | 'name_and_tag'>('tag_only');
   const [tgCloudSynced, setTgCloudSynced] = useState<boolean>(() =>
     Boolean(getTelegramCloudStorage())
   );
@@ -871,11 +913,20 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // Dynamically switch background audio loop between ambient 'camp' music and intense 'battle' music
+  // Dynamically switch background audio loop between 'camp', 'battle', and epic 'boss' soundtrack
   useEffect(() => {
-    const targetTrack = currentScreen === 'PVE' ? 'battle' : 'camp';
+    const isBossOrArena =
+      currentScreen === 'boss' ||
+      currentScreen === 'arena' ||
+      (currentScreen === 'PVE' &&
+        (combatMode === 'raid' || combatMode === 'clan_boss' || Boolean(enemy?.isBoss)));
+    const targetTrack = isBossOrArena
+      ? 'boss'
+      : currentScreen === 'PVE'
+      ? 'battle'
+      : 'camp';
     soundEngine.setBgmTrack(targetTrack);
-  }, [currentScreen]);
+  }, [currentScreen, combatMode, enemy?.isBoss]);
 
   const showToast = useCallback(
     (text: string, type: 'info' | 'success' | 'error' = 'info') => {
@@ -3073,7 +3124,7 @@ export default function App() {
 
     setHero((prev) => {
       const nextInv = [...prev.inventory];
-      if (nextInv.length < 15) {
+      if (nextInv.length < (prev.bagCapacity || 15)) {
         nextInv.push(siegeLoot.id);
       }
       const curEvId = prev.activeWorldEventId || 'ev_eclipse';
@@ -3723,7 +3774,7 @@ export default function App() {
 
       // 2. Legendary Weapon/Armor (+3 forged)
       const legItem = createDynamicItem(
-        pickTpl('base_armor'),
+        pickTpl('base_chest'),
         Math.max(1, targetLvl + 1),
         'legendary',
         true,
@@ -3734,7 +3785,7 @@ export default function App() {
 
       // 3. Epic Artifact #1 (+2 forged)
       const epicItem1 = createDynamicItem(
-        pickTpl('base_helm'),
+        pickTpl('base_head'),
         Math.max(1, targetLvl),
         'epic',
         true,
@@ -3755,8 +3806,8 @@ export default function App() {
       setItemsDb((prev) => ({ ...prev, [epicItem2.id]: epicItem2 }));
 
       // 5 & 6. Contraband Potion + Raid Tickets / Gold Bundles
-      const potionId = INITIAL_ITEMS_DB['pot_big'] ? 'pot_big' : 'pot_small';
-      const smallPotionId = INITIAL_ITEMS_DB['pot_small'] ? 'pot_small' : potionId;
+      const potionId = INITIAL_ITEMS_DB['pot_heal_2'] ? 'pot_heal_2' : 'pot_heal_1';
+      const smallPotionId = INITIAL_ITEMS_DB['pot_heal_1'] ? 'pot_heal_1' : potionId;
 
       return [
         {
@@ -4290,12 +4341,31 @@ export default function App() {
     );
   };
 
-  // Quick 1-Click Stage Preset Switcher so the user can test Stage I, II, and III balance immediately
+  // Quick 1-Click Stage Switcher (In Fair Play mode jumps to unlocked Stage floor; in Sandbox switches test preset)
   const jumpToStagePreset = (stageId: 1 | 2 | 3) => {
     if (fairPlayMode) {
+      const minStageFloor = stageId === 1 ? 1 : stageId === 2 ? 36 : 71;
+      if (hero.maxFloor < minStageFloor) {
+        soundEngine.play('click');
+        showToast(
+          `🔒 ${GAME_STAGES[stageId - 1].name} откроется на ${minStageFloor}-м этаже Башни (ваш рекорд: Этаж ${hero.maxFloor})!`,
+          'info'
+        );
+        return;
+      }
+      const targetFl =
+        stageId === 1
+          ? Math.min(35, Math.max(1, hero.maxFloor))
+          : stageId === 2
+          ? Math.min(70, Math.max(36, hero.maxFloor))
+          : Math.max(71, hero.maxFloor);
+      soundEngine.play('click');
+      setHero((prev) => ({ ...prev, floor: targetFl }));
+      initPveCombat(targetFl);
+      setCurrentScreen('PVE');
       showToast(
-        '🛡️ Включен режим «Честная Игра»! Отключите его в верхней панели, если хотите протестировать пресеты стадий.',
-        'info'
+        `⚔️ Переход в ${GAME_STAGES[stageId - 1].name} (Этаж ${targetFl})!`,
+        'success'
       );
       return;
     }
@@ -4382,29 +4452,6 @@ export default function App() {
     { id: 'friends', label: 'Клан 🏰', icon: <Users className="w-4 h-4" /> },
   ];
 
-  // Quick Sandbox Cheat Actions for User Testing
-  const grantSandboxLoot = () => {
-    soundEngine.play('coins');
-    const templates = [
-      'base_sword',
-      'base_chest',
-      'base_shield',
-      'base_amulet',
-      'base_ring',
-    ];
-    const tpl = templates[Math.floor(Math.random() * templates.length)];
-    const relic = createDynamicItem(tpl, hero.level, 'relic', true, true);
-    setHero((prev) => {
-      const cap = prev.bagCapacity || 15;
-      if (prev.inventory.length >= cap) {
-        showToast(`Сумка полна (${cap}/${cap})! Расширьте сумку или освободите слот.`, 'error');
-        return prev;
-      }
-      showToast(`В сумку добавлена Реликвия: ${relic.name}!`, 'success');
-      return { ...prev, inventory: [...prev.inventory, relic.id] };
-    });
-  };
-
   return (
     <div
       className={`${
@@ -4448,8 +4495,20 @@ export default function App() {
           </button>
         </div>
 
-        {/* Clean Right Controls: ONLY Live Chat & Unified Settings Menu */}
+        {/* Clean Right Controls: Promo/Link Preview, Live Chat & Unified Settings Menu */}
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            onClick={() => {
+              soundEngine.play('click');
+              setShowAdPromoModal(true);
+            }}
+            className="px-2 py-1 rounded-lg border border-amber-500/45 bg-amber-950/70 hover:bg-amber-900/80 text-amber-200 text-[10.5px] font-extrabold transition-all flex items-center gap-1 cursor-pointer active:scale-95"
+            title="Рекламное превью с реферальной ссылкой и анализ готовности проекта"
+          >
+            <span>📢</span>
+            <span className="hidden sm:inline">Реклама</span>
+          </button>
+
           <button
             onClick={() => {
               soundEngine.play('click');
@@ -4548,315 +4607,278 @@ export default function App() {
       )}
 
       {/* Main Content Container */}
-      <main
-        className={`flex-1 min-h-0 w-full mx-auto flex flex-col ${
-          viewLayout === 'mobile'
-            ? 'max-w-[1180px] px-1.5 sm:px-3 py-1 sm:py-2'
-            : 'max-w-[1400px] px-3 sm:px-6 py-4'
-        }`}
-      >
-        {viewLayout === 'architecture' ? (
-          <div className="overflow-y-auto pr-1 animate-screen-transition">
-            <TelegramDeployCenter onNotify={showToast} />
-          </div>
-        ) : (
-          /* PLAYABLE GAME SIMULATOR (FLUID 1-SCREEN OR SPLIT SANDBOX) */
-          <div
-            className={
-              viewLayout === 'split'
-                ? 'grid grid-cols-1 lg:grid-cols-12 gap-6 items-start'
-                : 'flex-1 min-h-0 flex flex-col w-full'
-            }
-          >
-            {/* LEFT / CENTER: FLUID RESPONSIVE GAME FRAME FOR ALL PHONES & TABLETS */}
+      <main className="flex-1 min-h-0 w-full max-w-[1180px] mx-auto flex flex-col px-1.5 sm:px-3 py-1 sm:py-2">
+        <div className="flex-1 min-h-0 flex flex-col w-full">
+          <div className="flex-1 min-h-0 flex flex-col w-full">
             <div
-              className={
-                viewLayout === 'mobile'
-                  ? 'flex-1 min-h-0 flex flex-col w-full'
-                  : 'lg:col-span-5 xl:col-span-5 flex justify-center'
-              }
+              className={`w-full flex-1 min-h-0 rounded-2xl aaa-panel overflow-hidden flex flex-col ${
+                screenShake ? 'animate-shake' : ''
+              }`}
             >
-              <div
-                className={`w-full ${
-                  viewLayout === 'split'
-                    ? 'max-w-[440px] h-[760px]'
-                    : 'flex-1 min-h-0'
-                } rounded-2xl aaa-panel overflow-hidden flex flex-col ${
-                  screenShake ? 'animate-shake' : ''
-                }`}
-              >
-                {/* UNIFIED COMPACT HERO HUD (1 Slim Bar for Hero, EXP, Floor & Currencies) */}
-                <div className="px-2.5 sm:px-4 py-1.5 bg-gradient-to-r from-zinc-950 via-[#12100e] to-zinc-950 border-b border-amber-500/25 shrink-0">
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    {/* Left: Class Icon, Name, Level, Floor, Ascension */}
-                    <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
-                      <span className="text-base sm:text-lg shrink-0">
-                        {CLASSES[hero.baseClass].icon}
-                      </span>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-display font-bold text-amber-100 truncate text-xs sm:text-sm">
-                            {hero.name}
-                          </span>
-                          <button
-                            onClick={() => {
-                              soundEngine.play('click');
-                              setOriginName(hero.name);
-                              setOriginFaction(hero.faction || 'alliance');
-                              setOriginClass(hero.baseClass);
-                              setShowOriginModal(true);
-                            }}
-                            title="Ритуал Происхождения: Выбор Стороны (Альянс / Тьма), Класса и Клана"
-                            className={`px-1.5 py-0.2 rounded border text-[9.5px] font-extrabold shrink-0 cursor-pointer transition-transform active:scale-95 flex items-center gap-1 ${
-                              (hero.faction || 'alliance') === 'alliance'
-                                ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
-                                : 'bg-purple-950/90 border-purple-400/60 text-purple-200'
-                            }`}
-                          >
-                            <span>
-                              {(hero.faction || 'alliance') === 'alliance' ? '☀️ Альянс' : '🩸 Тьма'}
-                            </span>
-                          </button>
-                          <span className="px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-mono-num text-amber-300 font-extrabold shrink-0">
-                            Ур.{hero.level}
-                          </span>
-                          <span className="px-1.5 py-0.2 rounded bg-emerald-950/80 border border-emerald-500/30 text-[10px] font-mono-num text-emerald-300 font-extrabold shrink-0">
-                            Эт.{hero.floor}
-                          </span>
-                          {(hero.ascension || 0) > 0 && (
-                            <span className="px-1 py-0.2 rounded bg-rose-950 border border-rose-500/50 text-rose-200 font-mono-num text-[10px] font-bold shrink-0">
-                              ★{hero.ascension}
-                            </span>
-                          )}
-                          <button
-                            onClick={() => {
-                              soundEngine.play('click');
-                              setCurrentScreen('talents');
-                            }}
-                            title={`Подкласс: ${subClassInfo.activeSub.name} (${subClassInfo.activeSub.passiveBonusText})`}
-                            className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-zinc-900/90 border border-amber-400/40 text-[9.5px] font-bold text-amber-200 hover:border-amber-300 cursor-pointer shrink-0"
-                          >
-                            <span>{subClassInfo.activeSub.icon}</span>
-                            <span className="truncate max-w-[115px]">
-                              {subClassInfo.activeSub.name}
-                            </span>
-                          </button>
-                        </div>
-                        {/* Integrated Slim EXP Progress Bar */}
-                        <div className="flex items-center gap-1.5 mt-0.5">
-                          <div className="w-20 sm:w-32 h-1.5 bg-zinc-950 rounded-full overflow-hidden border border-amber-500/25">
-                            <div
-                              className="h-full aaa-exp-bar transition-all duration-300"
-                              style={{
-                                width: `${Math.min(100, (hero.exp / hero.expNext) * 100)}%`,
-                              }}
-                            />
-                          </div>
-                          <span className="text-[9px] font-mono-num text-zinc-400">
-                            {hero.exp}/{hero.expNext} XP
-                          </span>
-                          {hero.unspentPoints > 0 && (
-                            <span className="text-[9px] font-bold text-emerald-400 animate-pulse">
-                              +{hero.unspentPoints} очк.
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
+              {/* UNIFIED DECLUTTERED HERO HUD (Clean Typographic Hierarchy + Currencies) */}
+              <div className="px-3 sm:px-4 py-1.5 bg-gradient-to-r from-zinc-950 via-[#12100e] to-zinc-950 border-b border-amber-500/20 shrink-0">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  {/* Left: Class Emblem, Hero Name, @Tag Bind & Clean Unboxed Status Line */}
+                  <div className="flex items-center gap-2 min-w-0">
+                    <button
+                      onClick={() => {
+                        soundEngine.play('click');
+                        setOriginName(hero.name);
+                        setOriginFaction(hero.faction || 'alliance');
+                        setOriginClass(hero.baseClass);
+                        setShowOriginModal(true);
+                      }}
+                      title="Профиль Героя: Смена Стороны (Альянс / Тьма) и Класса"
+                      className="w-8 h-8 rounded-xl bg-zinc-900/90 border border-amber-500/35 flex items-center justify-center text-base shrink-0 cursor-pointer hover:border-amber-400 transition-colors"
+                    >
+                      {CLASSES[hero.baseClass].icon}
+                    </button>
 
-                    {/* Right: Currencies (Gold, Gems, Tickets) + Quick '?' Action Spotlight Trigger */}
-                    <div className="flex items-center gap-1 sm:gap-1.5 font-mono-num text-[11px] sm:text-xs shrink-0">
-                      <span className="px-1.5 sm:px-2 py-0.5 rounded-md bg-zinc-900/90 border border-amber-500/30 text-amber-300 font-bold">
-                        💰 {hero.gold >= 100000 ? `${(hero.gold / 1000).toFixed(0)}k` : hero.gold.toLocaleString()}
-                      </span>
-                      <span className="px-1.5 sm:px-2 py-0.5 rounded-md bg-zinc-900/90 border border-sky-500/30 text-sky-300 font-bold">
-                        💎 {hero.gems}
-                      </span>
-                      <span
-                        title="Билеты Рейда"
-                        className="hidden sm:inline-flex px-1.5 py-0.5 rounded-md bg-zinc-900/90 border border-rose-500/30 text-rose-300 font-bold"
-                      >
-                        🎟️ {hero.tickets}
-                      </span>
-                      <button
-                        onClick={() => {
-                          soundEngine.play('click');
-                          setShowScreenHelp((prev) => !prev);
-                        }}
-                        title="Пояснение механики этого экрана и подсветка кнопок действий (?)"
-                        className={`w-6 h-6 rounded-lg border font-sans font-black text-xs flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
-                          showScreenHelp
-                            ? 'bg-sky-400 text-zinc-950 border-white shadow-[0_0_12px_rgba(56,189,248,0.85)]'
-                            : 'bg-sky-950/90 hover:bg-sky-900 border-sky-400/60 text-sky-200'
-                        }`}
-                      >
-                        ?
-                      </button>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => {
+                            soundEngine.play('click');
+                            setTagBindInput(hero.telegramTag || hero.name || '');
+                            setShowTagBindModal(true);
+                          }}
+                          title="Нажмите, чтобы привязать тег Telegram (@username) к нику персонажа"
+                          className="font-display font-bold text-amber-100 hover:text-amber-300 truncate text-xs sm:text-sm cursor-pointer flex items-center gap-1"
+                        >
+                          <span className="truncate">{hero.name}</span>
+                          <span className="text-[10px] font-sans font-semibold text-sky-300/90 shrink-0">
+                            {hero.telegramTag ? hero.telegramTag : '🔗 @ник'}
+                          </span>
+                        </button>
+
+                        <span className="text-zinc-600 hidden sm:inline">·</span>
+
+                        <span className="text-[11px] font-mono-num font-bold text-amber-300 shrink-0">
+                          Ур.{hero.level}
+                        </span>
+
+                        <span className="text-zinc-600">·</span>
+
+                        <span className="text-[11px] font-mono-num font-semibold text-zinc-300 shrink-0">
+                          Эт.{hero.floor}
+                        </span>
+
+                        {(hero.ascension || 0) > 0 && (
+                          <span className="text-[10px] font-mono-num font-bold text-rose-300 shrink-0">
+                            ★{hero.ascension}
+                          </span>
+                        )}
+
+                        <button
+                          onClick={() => {
+                            soundEngine.play('click');
+                            setCurrentScreen('talents');
+                          }}
+                          title={`Подкласс: ${subClassInfo.activeSub.name} (${subClassInfo.activeSub.passiveBonusText})`}
+                          className="hidden md:inline-flex items-center gap-1 text-[10.5px] font-semibold text-zinc-400 hover:text-amber-200 cursor-pointer shrink-0"
+                        >
+                          <span>·</span>
+                          <span>{subClassInfo.activeSub.icon}</span>
+                          <span className="truncate max-w-[120px]">{subClassInfo.activeSub.name}</span>
+                        </button>
+                      </div>
+
+                      {/* Slim EXP Bar + Faction Text */}
+                      <div className="flex items-center gap-2 mt-0.5">
+                        <div className="w-20 sm:w-28 h-1.5 bg-zinc-950 rounded-full overflow-hidden border border-amber-500/20">
+                          <div
+                            className="h-full aaa-exp-bar transition-all duration-300"
+                            style={{
+                              width: `${Math.min(100, (hero.exp / hero.expNext) * 100)}%`,
+                            }}
+                          />
+                        </div>
+                        <span className="text-[9.5px] font-mono-num text-zinc-400">
+                          {hero.exp}/{hero.expNext} XP
+                        </span>
+                        <button
+                          onClick={() => {
+                            soundEngine.play('click');
+                            setOriginName(hero.name);
+                            setOriginFaction(hero.faction || 'alliance');
+                            setOriginClass(hero.baseClass);
+                            setShowOriginModal(true);
+                          }}
+                          className="text-[9.5px] font-semibold text-zinc-400 hover:text-amber-200 cursor-pointer hidden sm:inline"
+                        >
+                          {(hero.faction || 'alliance') === 'alliance' ? '☀️ Альянс' : '🩸 Ковенант'}
+                        </button>
+                        {hero.unspentPoints > 0 && (
+                          <span className="text-[9.5px] font-bold text-emerald-400 animate-pulse">
+                            +{hero.unspentPoints} очк.
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                {/* ACTIVE FLUID SCREEN VIEWPORT (Fits on 1 Screen on Phones & Tablets) */}
-                <div
-                  className="flex-1 min-h-0 overflow-y-auto p-2 sm:p-3 flex flex-col bg-cover bg-center relative"
-                  style={{
-                    backgroundImage: `linear-gradient(180deg, rgba(10,10,14,0.88) 0%, rgba(7,7,10,0.95) 100%), url('/static/begraund/1784901836658.png')`,
-                  }}
-                >
-                  {/* CONTEXTUAL '?' SCREEN MECHANICS & ACTION SPOTLIGHT POPUP */}
-                  {showScreenHelp && (() => {
-                    const guide = SCREEN_HELP_GUIDES[currentScreen] || SCREEN_HELP_GUIDES.hero;
-                    return (
-                      <div className="mb-2.5 p-3 rounded-2xl border-2 border-sky-400/80 bg-zinc-950/95 shadow-[0_14px_38px_rgba(0,0,0,0.95),0_0_24px_rgba(56,189,248,0.28)] animate-modal-card z-30">
-                        <div className="flex items-start justify-between gap-2 pb-2 border-b border-sky-500/25">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span className="w-7 h-7 rounded-xl bg-sky-500 text-zinc-950 font-black text-sm flex items-center justify-center shrink-0 shadow-[0_0_12px_rgba(56,189,248,0.7)]">
-                              ?
+                  {/* Right: Clean Tabular Currencies + '?' Mechanics Guide Button */}
+                  <div className="flex items-center gap-2 sm:gap-3 font-mono-num text-[11px] sm:text-xs shrink-0">
+                    <span className="text-amber-300 font-bold" title="Золото">
+                      💰 {hero.gold >= 100000 ? `${(hero.gold / 1000).toFixed(0)}k` : hero.gold.toLocaleString()}
+                    </span>
+                    <span className="text-sky-300 font-bold" title="Алмазы">
+                      💎 {hero.gems}
+                    </span>
+                    <span className="hidden sm:inline text-rose-300 font-bold" title="Билеты Рейда">
+                      🎟️ {hero.tickets}
+                    </span>
+                    <button
+                      onClick={() => {
+                        soundEngine.play('click');
+                        setShowScreenHelp((prev) => !prev);
+                      }}
+                      title="Пояснение механики этого экрана (?)"
+                      className={`w-6 h-6 rounded-lg border font-sans font-bold text-xs flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
+                        showScreenHelp
+                          ? 'bg-sky-400 text-zinc-950 border-white shadow-[0_0_12px_rgba(56,189,248,0.85)]'
+                          : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-zinc-300'
+                      }`}
+                    >
+                      ?
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* ACTIVE FLUID SCREEN VIEWPORT (Fits on 1 Screen on Phones & Tablets) */}
+              <div
+                className="flex-1 min-h-0 overflow-y-auto p-2 sm:p-3 flex flex-col bg-cover bg-center relative"
+                style={{
+                  backgroundImage: `linear-gradient(180deg, rgba(10,10,14,0.88) 0%, rgba(7,7,10,0.95) 100%), url('/static/begraund/1784901836658.png')`,
+                }}
+              >
+                {/* CONTEXTUAL '?' SCREEN MECHANICS & ACTION SPOTLIGHT POPUP */}
+                {showScreenHelp && (() => {
+                  const guide = SCREEN_HELP_GUIDES[currentScreen] || SCREEN_HELP_GUIDES.hero;
+                  return (
+                    <div className="mb-2.5 p-3 rounded-2xl border-2 border-sky-400/80 bg-zinc-950/95 shadow-[0_14px_38px_rgba(0,0,0,0.95),0_0_24px_rgba(56,189,248,0.28)] animate-modal-card z-30">
+                      <div className="flex items-start justify-between gap-2 pb-2 border-b border-sky-500/25">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="w-7 h-7 rounded-xl bg-sky-500 text-zinc-950 font-black text-sm flex items-center justify-center shrink-0 shadow-[0_0_12px_rgba(56,189,248,0.7)]">
+                            ?
+                          </span>
+                          <div className="min-w-0">
+                            <div className="font-display text-xs sm:text-sm font-black text-sky-300 tracking-wide">
+                              {guide.title}
+                            </div>
+                            <div className="text-[11px] text-zinc-200 leading-snug">
+                              {guide.subtitle}
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          onClick={() => {
+                            soundEngine.play('click');
+                            setShowScreenHelp(false);
+                          }}
+                          className="px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-300 text-[10px] font-extrabold cursor-pointer shrink-0"
+                        >
+                          Понятно ✕
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 mt-2">
+                        {guide.actions.map((act) => (
+                          <div
+                            key={act.badge + act.name}
+                            className="p-2 rounded-xl bg-zinc-900/95 border border-sky-500/35 flex items-start gap-2"
+                          >
+                            <span className="px-1.5 py-0.5 rounded-md bg-sky-400 text-zinc-950 font-black text-xs leading-none shrink-0 mt-0.5">
+                              {act.badge}
                             </span>
                             <div className="min-w-0">
-                              <div className="font-display text-xs sm:text-sm font-black text-sky-300 tracking-wide">
-                                {guide.title}
+                              <div className="text-[11px] font-extrabold text-amber-300 leading-tight">
+                                {act.name}
                               </div>
-                              <div className="text-[11px] text-zinc-200 leading-snug">
-                                {guide.subtitle}
+                              <div className="text-[10.5px] text-zinc-200 leading-snug mt-0.5">
+                                {act.desc}
                               </div>
                             </div>
                           </div>
-                          <button
-                            onClick={() => {
-                              soundEngine.play('click');
-                              setShowScreenHelp(false);
-                            }}
-                            className="px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-300 text-[10px] font-extrabold cursor-pointer shrink-0"
-                          >
-                            Понятно ✕
-                          </button>
-                        </div>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 mt-2">
-                          {guide.actions.map((act) => (
-                            <div
-                              key={act.badge + act.name}
-                              className="p-2 rounded-xl bg-zinc-900/95 border border-sky-500/35 flex items-start gap-2"
-                            >
-                              <span className="px-1.5 py-0.5 rounded-md bg-sky-400 text-zinc-950 font-black text-xs leading-none shrink-0 mt-0.5">
-                                {act.badge}
-                              </span>
-                              <div className="min-w-0">
-                                <div className="text-[11px] font-extrabold text-amber-300 leading-tight">
-                                  {act.name}
-                                </div>
-                                <div className="text-[10.5px] text-zinc-200 leading-snug mt-0.5">
-                                  {act.desc}
-                                </div>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-
-                        <div className="mt-2 pt-1.5 border-t border-zinc-800/90 flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
-                          <span className="text-emerald-300 font-semibold">
-                            💡 {guide.tip}
-                          </span>
-                          <span className="text-sky-300/90 font-bold text-[10px]">
-                            ✨ Подсвеченные кнопки ①–④ ниже можно нажимать прямо сейчас!
-                          </span>
-                        </div>
+                        ))}
                       </div>
-                    );
-                  })()}
 
-                  <div
-                    key={`${currentScreen}-${clanTab}`}
-                    className="flex-1 min-h-0 flex flex-col animate-screen-transition"
-                  >
-                  {/* SCREEN 1: HERO & INVENTORY (FLUID 1-SCREEN PAPERDOLL + STATS + BAG) */}
-                  {currentScreen === 'hero' && (
-                    <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-start my-auto">
-                      {/* LEFT COLUMN ON TABLETS (md:col-span-6): Compact Stage Bar + Paperdoll Diorama */}
-                      <div className="md:col-span-6 space-y-2">
-                        {/* Compact 1-Row Stage & Ascension Strip */}
-                        {(() => {
-                          const activeStage = getStageForFloor(hero.floor);
-                          const ascRank = hero.ascension || 0;
-                          return (
-                            <div className="p-2 rounded-xl aaa-gilded-frame space-y-1.5">
-                              <div className="flex items-center justify-between gap-1.5">
-                                <div className="flex items-center gap-1.5 min-w-0">
-                                  <span className="font-display text-[11px] font-extrabold text-amber-300 truncate">
-                                    {activeStage.name} ({activeStage.floorRange})
-                                  </span>
-                                  {ascRank > 0 && (
-                                    <span className="px-1.5 py-0.2 rounded bg-rose-950 border border-rose-500/60 text-rose-200 font-mono-num text-[9px] shrink-0">
-                                      ★{ascRank} (+{ascRank * 25}%)
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="flex items-center gap-1 shrink-0">
-                                  <button
-                                    onClick={ascendTower}
-                                    className={`px-2 py-0.5 rounded-lg text-[9px] font-extrabold uppercase border transition-all cursor-pointer ${
-                                      hero.maxFloor >= 100
-                                        ? 'aaa-btn-crimson animate-pulse'
-                                        : 'bg-zinc-900/90 border-zinc-700 text-zinc-400 hover:text-zinc-200'
-                                    }`}
-                                    title="Вознесение Башни после 100 этажа (+25% ко всем статам)"
-                                  >
-                                    🌟 ★{(hero.ascension || 0) + 1} ({hero.maxFloor}/100)
-                                  </button>
-                                  <button
-                                    onClick={() =>
-                                      setConfirmDialog({
-                                        title: 'Сброс Прогресса',
-                                        message:
-                                          'Сбросить прогресс героя до начального 1 уровня и стартового снаряжения?',
-                                        onConfirm: () => {
-                                          localStorage.removeItem('arena_rpg_preview_hero_v1');
-                                          setHero(DEFAULT_HERO);
-                                          showToast(
-                                            'Прогресс сброшен до начального состояния.',
-                                            'info'
-                                          );
-                                        },
-                                      })
-                                    }
-                                    className="p-1 text-[10px] font-bold bg-rose-950/90 text-rose-200 border border-rose-700/60 rounded-lg hover:bg-rose-900 cursor-pointer"
-                                    title="Сброс героя"
-                                  >
-                                    <RotateCcw className="w-3 h-3" />
-                                  </button>
-                                </div>
-                              </div>
+                      <div className="mt-2 pt-1.5 border-t border-zinc-800/90 flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
+                        <span className="text-emerald-300 font-semibold">
+                          💡 {guide.tip}
+                        </span>
+                        <span className="text-sky-300/90 font-bold text-[10px]">
+                          ✨ Подсвеченные кнопки ①–④ ниже можно нажимать прямо сейчас!
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })()}
 
-                              {/* 3 Compact Stage Pills */}
-                              <div className="grid grid-cols-3 gap-1">
-                                {GAME_STAGES.map((st) => {
-                                  const isCurrent = activeStage.id === st.id;
-                                  return (
-                                    <button
-                                      key={st.id}
-                                      onClick={() => jumpToStagePreset(st.id)}
-                                      className={`px-2 py-1 rounded-lg border text-left transition-all cursor-pointer ${
-                                        isCurrent
-                                          ? `${st.badgeColor}`
-                                          : 'bg-zinc-950/85 border-zinc-800/90 text-zinc-400 hover:border-amber-500/40'
-                                      }`}
-                                      title={`${st.name} (${st.recLevel})`}
-                                    >
-                                      <div className="flex items-center justify-between text-[9px] font-extrabold">
-                                        <span>СТ. {st.id === 1 ? 'I' : st.id === 2 ? 'II' : 'III'}</span>
-                                        <span className="font-mono-num opacity-80">{st.recLevel}</span>
-                                      </div>
-                                      <div className="text-[9px] font-mono-num text-amber-300/90 truncate">
-                                        💰x{st.goldScale} · Рел.+{st.relicBonusChance}%
-                                      </div>
-                                    </button>
-                                  );
-                                })}
-                              </div>
+                <div
+                  key={`${currentScreen}-${clanTab}`}
+                  className="flex-1 min-h-0 flex flex-col animate-screen-transition"
+                >
+                {/* SCREEN 1: HERO & INVENTORY (FLUID 1-SCREEN PAPERDOLL + STATS + BAG) */}
+                {currentScreen === 'hero' && (
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-start my-auto">
+                    {/* LEFT COLUMN ON TABLETS (md:col-span-6): Sleek 1-Line Stage Bar + Paperdoll Diorama */}
+                    <div className="md:col-span-6 space-y-2">
+                      {/* Sleek Single-Row Stage & Ascension Strip */}
+                      {(() => {
+                        const activeStage = getStageForFloor(hero.floor);
+                        const ascRank = hero.ascension || 0;
+                        return (
+                          <div className="px-2.5 py-2 rounded-xl aaa-gilded-frame flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="font-display text-xs font-bold text-amber-200 truncate">
+                                {activeStage.name}
+                              </span>
+                              <span className="text-[10px] font-mono-num text-zinc-400">
+                                ({activeStage.floorRange})
+                              </span>
+                              {ascRank > 0 && (
+                                <span className="text-[10px] font-mono-num font-bold text-rose-300">
+                                  · ★{ascRank} (+{ascRank * 25}%)
+                                </span>
+                              )}
                             </div>
-                          );
-                        })()}
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              {GAME_STAGES.map((st) => {
+                                const isCurrent = activeStage.id === st.id;
+                                return (
+                                  <button
+                                    key={st.id}
+                                    onClick={() => jumpToStagePreset(st.id)}
+                                    title={`${st.name} (${st.recLevel}) — Золото x${st.goldScale}, Реликвии +${st.relicBonusChance}%`}
+                                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all cursor-pointer ${
+                                      isCurrent
+                                        ? 'bg-amber-400 text-zinc-950 shadow-sm'
+                                        : 'bg-zinc-900/90 text-zinc-400 hover:text-zinc-200 border border-zinc-800'
+                                    }`}
+                                  >
+                                    I{st.id === 2 ? 'I' : st.id === 3 ? 'II' : ''}
+                                  </button>
+                                );
+                              })}
+
+                              <button
+                                onClick={ascendTower}
+                                className={`ml-1 px-2 py-0.5 rounded-md text-[10px] font-extrabold border transition-all cursor-pointer ${
+                                  hero.maxFloor >= 100
+                                    ? 'aaa-btn-crimson animate-pulse'
+                                    : 'bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                                }`}
+                                title="Вознесение Башни после 100 этажа (+25% ко всем статам)"
+                              >
+                                🌟 {hero.maxFloor}/100
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                         {/* Compact Paperdoll Diorama */}
                         <div
@@ -7062,50 +7084,58 @@ export default function App() {
                                       method: 'POST',
                                       headers: { 'Content-Type': 'application/json' },
                                       body: JSON.stringify({
+                                        playerId: hero.id,
+                                        playerName: hero.name,
+                                        packId: pack.id,
                                         title: pack.title,
                                         description: `${pack.gems} Алмазов + ${pack.bonusGold} Золота`,
-                                        payload: pack.id,
                                         starsAmount: pack.stars,
                                         gemsAmount: pack.gems,
+                                        paymentMethod: 'stars',
                                       }),
                                     });
                                     const data = await res.json();
                                     if (
+                                      data.status === 'ok' &&
                                       data.mode === 'live_telegram' &&
                                       data.invoiceUrl &&
                                       window.Telegram?.WebApp?.openInvoice
                                     ) {
                                       window.Telegram.WebApp.openInvoice(
                                         data.invoiceUrl,
-                                        (status) => {
+                                        async (status) => {
                                           if (status === 'paid') {
-                                            soundEngine.play('coins');
-                                            setHero((prev) => ({
-                                              ...prev,
-                                              gems: prev.gems + pack.gems,
-                                              gold: prev.gold + pack.bonusGold,
-                                            }));
-                                            showToast(
-                                              `Оплачено ${pack.stars} XTR! Начислено +${pack.gems} 💎`,
-                                              'success'
-                                            );
+                                            const claimRes = await fetch('/api/payment-claim', {
+                                              method: 'POST',
+                                              headers: { 'Content-Type': 'application/json' },
+                                              body: JSON.stringify({
+                                                orderId: data.orderId,
+                                                telegramCallbackPaid: true,
+                                              }),
+                                            });
+                                            if (claimRes.ok) {
+                                              soundEngine.play('coins');
+                                              setHero((prev) => ({
+                                                ...prev,
+                                                gems: prev.gems + pack.gems,
+                                                gold: prev.gold + pack.bonusGold,
+                                              }));
+                                              showToast(
+                                                `✅ Оплачено ${pack.stars} XTR! Начислено +${pack.gems} 💎 и +${pack.bonusGold.toLocaleString()} 💰`,
+                                                'success'
+                                              );
+                                            }
+                                          } else if (status === 'cancelled') {
+                                            showToast('Оплата отменена пользователем.', 'info');
                                           }
                                         }
                                       );
                                     } else {
-                                      soundEngine.play('coins');
-                                      setHero((prev) => ({
-                                        ...prev,
-                                        gems: prev.gems + pack.gems,
-                                        gold: prev.gold + pack.bonusGold,
-                                      }));
-                                      showToast(
-                                        `Инвойс Telegram Stars (${pack.stars} XTR) успешно протестирован!`,
-                                        'success'
-                                      );
+                                      // Open full verified payment gateway modal (no free diamonds stub!)
+                                      setShowPaymentGatewayModal(true);
                                     }
                                   } catch {
-                                    showToast('Ошибка связи с /api/create-invoice', 'error');
+                                    setShowPaymentGatewayModal(true);
                                   }
                                 }}
                                 className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-zinc-950 font-bold text-xs font-mono-num cursor-pointer shrink-0"
@@ -7611,30 +7641,18 @@ export default function App() {
                             />
                             <div className="min-w-0">
                               <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="font-display text-xs sm:text-sm font-extrabold text-amber-300 truncate">
+                                <span className="font-display text-xs sm:text-sm font-extrabold text-amber-200 truncate">
                                   {currentClan?.name || 'Орден Багрового Заката'}
                                 </span>
-                                <span className="px-1.5 py-0.2 rounded bg-amber-500/20 border border-amber-400/50 text-[9px] font-mono-num font-extrabold text-amber-200 shrink-0">
-                                  [{currentClan?.tag || 'DAWN'}] Ур.{currentClan?.level || 5}
+                                <span className="text-[11px] font-mono-num font-bold text-amber-400 shrink-0">
+                                  [{currentClan?.tag || 'DAWN'}] · Ур.{currentClan?.level || 5}
                                 </span>
-                                <span
-                                  className={`px-1.5 py-0.2 rounded border text-[9px] font-extrabold shrink-0 ${
-                                    (currentClan?.faction || hero.faction || 'alliance') ===
-                                    'alliance'
-                                      ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
-                                      : 'bg-purple-950/85 border-purple-400/50 text-purple-200'
-                                  }`}
-                                >
+                                <span className="text-[10.5px] font-semibold text-zinc-400 hidden sm:inline">
+                                  ·{' '}
                                   {(currentClan?.faction || hero.faction || 'alliance') ===
                                   'alliance'
                                     ? '☀️ Альянс Света'
                                     : '🩸 Тёмный Ковенант'}
-                                </span>
-                                <span className="hidden sm:inline-block px-1.5 py-0.2 rounded bg-zinc-950/90 border border-emerald-500/40 text-[9px] font-bold text-emerald-300 shrink-0">
-                                  {
-                                    CLAN_DOCTRINES[currentClan?.doctrine || 'vanguard']
-                                      .name
-                                  }
                                 </span>
                               </div>
                               {currentClan && (
@@ -7646,38 +7664,55 @@ export default function App() {
                                   <span className="text-emerald-400 font-bold">
                                     +{computed.clanBonusPct}% Статы
                                   </span>
+                                  <span>·</span>
+                                  <span className="text-amber-300 font-bold">
+                                    🎖️ {hero.clanSeals || 0}
+                                  </span>
                                 </div>
                               )}
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-1.5 font-mono-num shrink-0">
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <button
+                              onClick={() => {
+                                soundEngine.play('click');
+                                setClanTab('citadel');
+                                setShowCreateClanForm(true);
+                                showToast(
+                                  '👑 Открыта Кузница Основания Клана: введите название, тег и выберите герб!',
+                                  'info'
+                                );
+                              }}
+                              className="px-2.5 py-1 rounded-lg aaa-btn-gold text-[10px] font-black uppercase cursor-pointer flex items-center gap-1 active:scale-95"
+                            >
+                              <span>➕ Создать Клан</span>
+                            </button>
+                            <button
+                              onClick={() => {
+                                soundEngine.play('click');
+                                setClanTab('citadel');
+                                setShowCreateClanForm(false);
+                                showToast(
+                                  '🛡️ Выберите любой Орден в списке ниже и нажмите «Вступить»!',
+                                  'info'
+                                );
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-emerald-500/45 text-emerald-300 text-[10px] font-extrabold uppercase cursor-pointer flex items-center gap-1 active:scale-95"
+                            >
+                              <span>🛡️ Вступить в Клан</span>
+                            </button>
                             <button
                               onClick={() => {
                                 soundEngine.play('click');
                                 setShowClanChatDrawer(true);
                                 setChatUnreadCount(0);
                               }}
-                              className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-amber-500 to-amber-400 text-zinc-950 text-[10px] font-black uppercase cursor-pointer flex items-center gap-1 shadow-md"
+                              className="px-2.5 py-1 rounded-lg bg-zinc-950/90 hover:bg-zinc-900 border border-amber-500/35 text-amber-200 text-[10px] font-extrabold cursor-pointer flex items-center gap-1"
                             >
-                              <MessageSquare className="w-3 h-3" />
-                              <span>Чат Ордена (LIVE)</span>
+                              <MessageSquare className="w-3 h-3 text-amber-400" />
+                              <span>Чат</span>
                             </button>
-                            <button
-                              onClick={() => {
-                                soundEngine.play('click');
-                                setOriginName(hero.name);
-                                setOriginFaction(hero.faction || 'alliance');
-                                setOriginClass(hero.baseClass);
-                                setShowOriginModal(true);
-                              }}
-                              className="px-2 py-1 rounded-lg bg-zinc-950/90 hover:bg-zinc-900 border border-amber-400/50 text-[10px] font-extrabold text-amber-200 cursor-pointer"
-                            >
-                              ✨ Сторона и Клан
-                            </button>
-                            <span className="px-2 py-1 rounded-lg bg-zinc-950/90 border border-amber-500/40 text-xs font-extrabold text-amber-300">
-                              🎖️ {hero.clanSeals || 0}
-                            </span>
                           </div>
                         </div>
 
@@ -7932,7 +7967,12 @@ export default function App() {
                                         );
                                         const attacker =
                                           allies[Math.floor(Math.random() * allies.length)] ||
-                                          currentClan.members[0];
+                                          currentClan.members[0] || {
+                                            id: hero.id,
+                                            name: hero.name,
+                                            cls: hero.baseClass,
+                                            level: hero.level,
+                                          };
                                         const simDmg = Math.floor(
                                           activeDef.maxHp * (0.04 + Math.random() * 0.04)
                                         );
@@ -8648,10 +8688,10 @@ export default function App() {
                                         showToast('Введите название и тег ордена!', 'error');
                                         return;
                                       }
-                                      const createCost = fairPlayMode ? 10000 : 0;
+                                      const createCost = fairPlayMode ? 1000 : 0;
                                       if (hero.gold < createCost) {
                                         showToast(
-                                          'Для основания Ордена требуется 10,000 💰 Золота!',
+                                          'Для основания Ордена требуется 1,000 💰 Золота!',
                                           'error'
                                         );
                                         return;
@@ -8703,7 +8743,7 @@ export default function App() {
                                     className="w-full py-1.5 rounded-lg aaa-btn-gold text-xs font-extrabold cursor-pointer"
                                   >
                                     {fairPlayMode
-                                      ? '👑 Основать Орден (💰 10,000)'
+                                      ? '👑 Основать Орден (💰 1,000)'
                                       : '👑 Основать Орден (Бесплатно в Тесте)'}
                                   </button>
                                 </div>
@@ -9027,7 +9067,12 @@ export default function App() {
                             <div className="grid grid-cols-1 gap-1.5 pt-1">
                               <button
                                 onClick={() => {
-                                  const refUrl = `https://t.me/arena_legends_bot?start=clan_${
+                                  const botUser =
+                                    (typeof localStorage !== 'undefined' &&
+                                      localStorage.getItem('arena_bot_username_v1')) ||
+                                    'ArenaOfLegends_bot';
+                                  const cleanBot = botUser.replace(/^@/, '').trim() || 'ArenaOfLegends_bot';
+                                  const refUrl = `https://t.me/${cleanBot}?start=clan_${
                                     currentClan?.tag || 'DAWN'
                                   }_${hero.id}`;
                                   navigator.clipboard?.writeText(refUrl);
@@ -9042,21 +9087,25 @@ export default function App() {
                               </button>
                               <button
                                 onClick={() => {
+                                  const botUser =
+                                    (typeof localStorage !== 'undefined' &&
+                                      localStorage.getItem('arena_bot_username_v1')) ||
+                                    'ArenaOfLegends_bot';
+                                  const cleanBot = botUser.replace(/^@/, '').trim() || 'ArenaOfLegends_bot';
+                                  const rawInviteUrl = `https://t.me/${cleanBot}?start=clan_${
+                                    currentClan?.tag || 'DAWN'
+                                  }_${hero.id}`;
                                   const shareText = encodeURIComponent(
                                     `Вступай в наш орден «${
                                       currentClan?.name || 'Орден Багрового Заката'
                                     }» и помоги добить Кланового Босса!`
                                   );
-                                  const refUrl = encodeURIComponent(
-                                    `https://t.me/arena_legends_bot?start=clan_${hero.id}`
-                                  );
+                                  const refUrl = encodeURIComponent(rawInviteUrl);
                                   const tgShare = `https://t.me/share/url?url=${refUrl}&text=${shareText}`;
                                   if (window.Telegram?.WebApp?.openTelegramLink) {
                                     window.Telegram.WebApp.openTelegramLink(tgShare);
                                   } else {
-                                    navigator.clipboard?.writeText(
-                                      `https://t.me/arena_legends_bot?start=clan_${hero.id}`
-                                    );
+                                    navigator.clipboard?.writeText(rawInviteUrl);
                                     showToast(
                                       'Ссылка приглашения в Орден скопирована!',
                                       'info'
@@ -9101,247 +9150,7 @@ export default function App() {
                 </div>
               </div>
             </div>
-
-            {/* RIGHT PANEL: PROJECT INSPECTOR, SANDBOX CHEATS & TELEGRAM EXPORT BUTTON */}
-            {viewLayout === 'split' && (
-              <div className="lg:col-span-7 xl:col-span-7 space-y-6 animate-screen-transition">
-                {/* Official Art & Live Telemetry Card */}
-                <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 overflow-hidden grid grid-cols-1 sm:grid-cols-12">
-                  <div className="sm:col-span-5 min-h-[190px]">
-                    <img
-                      src={COVER_ART_URL}
-                      alt="Arena of Legends Cover"
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <div className="sm:col-span-7 p-5 flex flex-col justify-between">
-                    <div>
-                      <div className="text-xs text-emerald-400 font-semibold">
-                        Готово к запуску в Telegram Mini Apps
-                      </div>
-                      <h2 className="font-display text-lg font-bold text-zinc-100 mt-1">
-                        Что было проверено и исправлено
-                      </h2>
-                      <p className="text-xs text-zinc-300 mt-2 leading-relaxed">
-                        Устранен синтаксический сбой в <code className="text-amber-300">calcDmg()</code>,
-                        исправлена ошибка, из-за которой таланты Берсерка ломали собственную броню
-                        вместо брони врага, добавлен рост комбо, дописаны все недостающие функции (
-                        <code className="text-amber-300">fleeCombat</code>,{' '}
-                        <code className="text-amber-300">switchRatingTab</code>,{' '}
-                        <code className="text-amber-300">friends</code>) и хендлеры оплаты Telegram
-                        Stars в <code className="text-amber-300">bot.py</code>.
-                      </p>
-                    </div>
-                    <div className="mt-4 pt-3 border-t border-zinc-800/80 flex items-center justify-between">
-                      <span className="text-xs text-zinc-400 font-mono-num">
-                        Бэкенд синхронизирован: /api/save · /api/leaderboard
-                      </span>
-                      <button
-                        onClick={() => setViewLayout('architecture')}
-                        className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-xs font-bold cursor-pointer whitespace-nowrap"
-                      >
-                        Скачать файлы для Telegram ➔
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Developer Sandbox Panel (Locked when Fair Play Mode is ON) */}
-                <div className="p-5 rounded-2xl border border-zinc-800 bg-zinc-900/50 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-xs font-bold text-amber-400 uppercase tracking-wider">
-                      <Wrench className="w-4 h-4" />
-                      {fairPlayMode
-                        ? '🛡️ Защита «Честная Игра» Активна (Анти-Чит)'
-                        : 'Песочница Разработчика (Быстрый тест контента)'}
-                    </div>
-                    <button
-                      onClick={() => setFairPlayMode(!fairPlayMode)}
-                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
-                        fairPlayMode
-                          ? 'bg-emerald-950 border-emerald-500/40 text-emerald-300'
-                          : 'bg-amber-950 border-amber-500/40 text-amber-300'
-                      }`}
-                    >
-                      {fairPlayMode ? 'Разблокировать Песочницу' : 'Включить Честную Игру'}
-                    </button>
-                  </div>
-
-                  {fairPlayMode ? (
-                    <div className="p-3.5 rounded-xl bg-zinc-950/90 border border-emerald-500/30 text-xs text-zinc-300 space-y-1.5">
-                      <div className="font-bold text-emerald-400">
-                        ✔ Все эксплойты и чит-кнопки отключены для честного соревновательного прогресса:
-                      </div>
-                      <ul className="list-disc list-inside text-[11px] text-zinc-400 space-y-0.5">
-                        <li>Ограничение зелий и свитков: максимум 1 расходник за боевой ход</li>
-                        <li>Защита Осады Клана: награда выдается только за реальный нанесенный урон в бою</li>
-                        <li>Сбалансирован Яд Тени (s1c/s2c/s3c) на 2.5M HP Боссах Клана и активированы все 60 талантов</li>
-                        <li>Авто-снятие классовых вещей при смене класса в Академии Классов</li>
-                      </ul>
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                      <button
-                        onClick={() => {
-                          soundEngine.play('coins');
-                          setHero((prev) => ({
-                            ...prev,
-                            gold: prev.gold + 10000,
-                            gems: prev.gems + 25,
-                            tickets: 3,
-                          }));
-                          showToast('+10,000 Золота, +25 Алмазов и 3 Билета Рейда!', 'success');
-                        }}
-                        className="py-2.5 px-3 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-amber-300 cursor-pointer text-left"
-                      >
-                        💰 +10 000 Золота & 25 💎
-                      </button>
-
-                      <button
-                        onClick={() => {
-                          soundEngine.play('skill');
-                          setHero((prev) => ({
-                            ...prev,
-                            level: Math.min(100, prev.level + 20),
-                            unspentPoints: prev.unspentPoints + 20,
-                            hp: computed.hp,
-                          }));
-                          showToast(
-                            'Герой получил +20 Уровней (открыт новый тир Талантов)!',
-                            'success'
-                          );
-                        }}
-                        className="py-2.5 px-3 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-emerald-300 cursor-pointer text-left"
-                      >
-                        ⬆️ +20 Уровней Героя
-                      </button>
-
-                      <button
-                        onClick={grantSandboxLoot}
-                        className="py-2.5 px-3 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-rose-400 cursor-pointer text-left"
-                      >
-                        🗡️ Выдать Реликвию в Сумку
-                      </button>
-
-                      <button
-                        onClick={() => {
-                          setHero((prev) => ({
-                            ...prev,
-                            floor: 10,
-                            maxFloor: Math.max(prev.maxFloor, 10),
-                          }));
-                          setCurrentScreen('PVE');
-                          initPveCombat(10);
-                        }}
-                        className="py-2.5 px-3 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-purple-300 cursor-pointer text-left"
-                      >
-                        👑 Этаж 10: Мега-Босс + Алтарь
-                      </button>
-
-                      <button
-                        onClick={() => {
-                          soundEngine.play('skill');
-                          setHero((prev) => ({
-                            ...prev,
-                            hp: computed.hp,
-                            deathDebuffEnd: 0,
-                          }));
-                          setZoneHealth({ head: 3, chest: 3, legs: 3 });
-                          showToast('Здоровье и броня всех зон полностью восстановлены!', 'success');
-                        }}
-                        className="py-2.5 px-3 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-sky-300 cursor-pointer text-left"
-                      >
-                        ❤️ Полное Исцеление + Ремонт
-                      </button>
-
-                      <button
-                        onClick={() => setViewLayout('architecture')}
-                        className="py-2.5 px-3 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-amber-500/40 text-xs font-semibold text-amber-300 cursor-pointer text-left"
-                      >
-                        📂 Отчет об Ошибках и Код
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {/* Quick Jump Screen Directory */}
-                <div className="p-5 rounded-2xl border border-zinc-800 bg-zinc-900/50 space-y-3">
-                  <div className="text-xs font-bold text-zinc-300 uppercase tracking-wider">
-                    Навигатор по 11 экранам проекта (index.html)
-                  </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                    {[
-                      {
-                        id: 'hero' as ScreenId,
-                        title: '01. Лагерь Героя',
-                        sub: '9 слотов экипировки, резиновая сумка до 35 мест, сравнение статов',
-                      },
-                      {
-                        id: 'talents' as ScreenId,
-                        title: '02. Дерево Талантов',
-                        sub: '5 тиров (Ур. 20–100) по 3 перка',
-                      },
-                      {
-                        id: 'PVE' as ScreenId,
-                        title: '03. Башня (PvE Бой)',
-                        sub: 'Удары/блоки по 3 зонам, прочность брони',
-                      },
-                      {
-                        id: 'boss' as ScreenId,
-                        title: '04. Мировые Боссы',
-                        sub: 'Голем, Архилич, Дракон (сетовый дроп)',
-                      },
-                      {
-                        id: 'arena' as ScreenId,
-                        title: '05. Колизей Вечности',
-                        sub: 'PvP против фантомов других игроков',
-                      },
-                      {
-                        id: 'blacksmith' as ScreenId,
-                        title: '06. Кузница',
-                        sub: 'Закалка предметов до +20 уровня',
-                      },
-                      {
-                        id: 'shop' as ScreenId,
-                        title: '07. Лавка Торговца',
-                        sub: 'Зелья, свитки и Telegram Stars (XTR)',
-                      },
-                      {
-                        id: 'classes' as ScreenId,
-                        title: '08. Академия Классов',
-                        sub: 'Рыцарь, Берсерк, Тень, Следопыт',
-                      },
-                      {
-                        id: 'rating' as ScreenId,
-                        title: '09. Зал Славы',
-                        sub: 'Пьедестал Топ-3 + сортировка по 3 вкладкам',
-                      },
-                    ].map((card) => (
-                      <button
-                        key={card.id}
-                        onClick={() => {
-                          soundEngine.play('click');
-                          setCurrentScreen(card.id);
-                        }}
-                        className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
-                          currentScreen === card.id
-                            ? 'border-amber-400 bg-amber-950/30'
-                            : 'border-zinc-800 bg-zinc-950/70 hover:border-zinc-700'
-                        }`}
-                      >
-                        <div className="text-xs font-bold text-zinc-100">{card.title}</div>
-                        <div className="text-[11px] text-zinc-400 mt-0.5 leading-snug">
-                          {card.sub}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
           </div>
-        )}
       </main>
 
       {/* MODAL 1: ITEM INSPECT & SIDE-BY-SIDE COMPARISON MODAL */}
@@ -9931,55 +9740,49 @@ export default function App() {
               </button>
             </div>
 
-            {/* PWA Install */}
+            {/* PWA Install & Promo Preview Button */}
+            <button
+              onClick={() => {
+                setShowSettingsMenuModal(false);
+                setShowAdPromoModal(true);
+              }}
+              className="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-amber-500 to-yellow-500 text-zinc-950 font-black text-xs uppercase tracking-wider cursor-pointer shadow-lg"
+            >
+              📢 Рекламное Превью со Ссылкой & Анализ (98%)
+            </button>
             <PWAInstallButton compact={false} />
 
-            {/* View Mode & Deploy Architecture Switcher */}
-            <div className="pt-2 border-t border-zinc-800 space-y-1.5">
-              <div className="text-[10px] font-bold uppercase text-zinc-400">
-                Режим отображения и Сервер:
-              </div>
-              <div className="grid grid-cols-3 gap-1.5">
-                <button
-                  onClick={() => {
-                    setViewLayout('mobile');
-                    setShowSettingsMenuModal(false);
-                  }}
-                  className={`py-2 rounded-lg text-xs font-bold cursor-pointer border ${
-                    viewLayout === 'mobile'
-                      ? 'bg-amber-400 text-zinc-950 border-amber-300'
-                      : 'bg-zinc-900 text-zinc-300 border-zinc-800'
-                  }`}
-                >
-                  📱 Игра
-                </button>
-                <button
-                  onClick={() => {
-                    setViewLayout('split');
-                    setShowSettingsMenuModal(false);
-                  }}
-                  className={`py-2 rounded-lg text-xs font-bold cursor-pointer border ${
-                    viewLayout === 'split'
-                      ? 'bg-amber-400 text-zinc-950 border-amber-300'
-                      : 'bg-zinc-900 text-zinc-300 border-zinc-800'
-                  }`}
-                >
-                  💻 Сплит
-                </button>
-                <button
-                  onClick={() => {
-                    setViewLayout('architecture');
-                    setShowSettingsMenuModal(false);
-                  }}
-                  className={`py-2 rounded-lg text-xs font-bold cursor-pointer border ${
-                    viewLayout === 'architecture'
-                      ? 'bg-amber-400 text-zinc-950 border-amber-300'
-                      : 'bg-zinc-900 text-zinc-300 border-zinc-800'
-                  }`}
-                >
-                  📂 Сервер/Бот
-                </button>
-              </div>
+            {/* Safe Player Account Actions (Nickname Bind & Hero Reset) */}
+            <div className="pt-2 border-t border-zinc-800 grid grid-cols-2 gap-2">
+              <button
+                onClick={() => {
+                  setShowSettingsMenuModal(false);
+                  setTagBindInput(hero.telegramTag || hero.name || '');
+                  setShowTagBindModal(true);
+                }}
+                className="py-2 px-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-sky-500/40 text-sky-200 text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5"
+              >
+                <span>🔗 Привязать @Ник</span>
+              </button>
+              <button
+                onClick={() => {
+                  setShowSettingsMenuModal(false);
+                  setConfirmDialog({
+                    title: 'Сброс Прогресса Героя',
+                    message:
+                      'Вы уверены, что хотите сбросить прогресс героя до начального 1 уровня и стартового снаряжения?',
+                    onConfirm: () => {
+                      localStorage.removeItem('arena_rpg_preview_hero_v1');
+                      setHero(DEFAULT_HERO);
+                      showToast('Прогресс сброшен до начального состояния.', 'info');
+                    },
+                  });
+                }}
+                className="py-2 px-2.5 rounded-xl bg-rose-950/70 hover:bg-rose-900/80 border border-rose-700/50 text-rose-200 text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Сброс героя</span>
+              </button>
             </div>
           </div>
         </div>
@@ -10046,16 +9849,38 @@ export default function App() {
               <div className="md:col-span-4 p-2.5 rounded-xl bg-zinc-900/90 border border-zinc-800 flex flex-col justify-between space-y-2">
                 <div>
                   <label className="text-[10px] font-bold text-amber-300 uppercase">
-                    1. Имя Вашего Героя
+                    1. Имя Вашего Героя (и @тег Telegram)
                   </label>
                   <input
                     type="text"
                     value={originName}
                     onChange={(e) => setOriginName(e.target.value)}
-                    placeholder="Имя гладиатора..."
-                    maxLength={18}
+                    placeholder="Например: @gladiator"
+                    maxLength={28}
                     className="w-full mt-1 px-2.5 py-1.5 rounded-xl bg-zinc-950 border border-amber-500/40 text-xs font-bold text-amber-100"
                   />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundEngine.play('click');
+                      const tgUsername = window.Telegram?.WebApp?.initDataUnsafe?.user?.username;
+                      const candidate = tgUsername ? `@${tgUsername}` : originName;
+                      const bound = bindTelegramTagToHeroName(candidate, 'tag_only');
+                      setOriginName(bound.finalName);
+                      setHero((prev) => ({
+                        ...prev,
+                        name: bound.finalName,
+                        telegramTag: bound.telegramTag,
+                      }));
+                      showToast(
+                        `🔗 Тег ${bound.telegramTag} привязан к нику героя (${bound.finalName})!`,
+                        'success'
+                      );
+                    }}
+                    className="mt-1.5 w-full py-1 px-2 rounded-lg border border-sky-400/50 bg-sky-950/70 hover:bg-sky-900 text-sky-200 text-[10px] font-extrabold cursor-pointer flex items-center justify-center gap-1"
+                  >
+                    <span>🔗 Привязать @тег Telegram к нику</span>
+                  </button>
                 </div>
                 <div className="p-2 rounded-xl bg-zinc-950/90 border border-zinc-800 text-[10px] text-zinc-300 space-y-0.5">
                   <div className="font-extrabold text-emerald-300">
@@ -10537,7 +10362,136 @@ export default function App() {
           );
         }}
         onUnreadChange={(cnt) => setChatUnreadCount(cnt)}
+        onOpenClanManage={(mode) => {
+          setCurrentScreen('friends');
+          setClanTab('citadel');
+          setShowCreateClanForm(mode === 'create');
+          showToast(
+            mode === 'create'
+              ? '👑 Открыта Кузница Основания Клана!'
+              : '🛡️ Выберите Орден в списке и нажмите «Вступить»!',
+            'info'
+          );
+        }}
       />
+
+      {/* TELEGRAM @TAG TO CHARACTER NICKNAME BINDING MODAL */}
+      {showTagBindModal && (
+        <div
+          className="fixed inset-0 z-[198] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop"
+          onClick={() => setShowTagBindModal(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-sky-500/45 bg-zinc-950 p-4 space-y-3.5 shadow-2xl animate-modal-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-zinc-800">
+              <div>
+                <h3 className="text-xs font-black uppercase tracking-wider text-sky-300">
+                  🔗 Привязка Ника в Теге (@username)
+                </h3>
+                <p className="text-[10px] text-zinc-400">
+                  Ваш Telegram @тег отображается в Рейтинге, Клане, PvP и Чате
+                </p>
+              </div>
+              <button
+                onClick={() => setShowTagBindModal(false)}
+                className="p-1.5 rounded-lg bg-zinc-900 text-zinc-400 hover:text-white border border-zinc-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-[11px] font-bold text-zinc-300">
+                Ваш Telegram @тег или ссылка t.me/username:
+              </label>
+              <input
+                type="text"
+                value={tagBindInput}
+                onChange={(e) => setTagBindInput(e.target.value)}
+                placeholder="@gladiator_arena"
+                maxLength={32}
+                className="w-full px-3 py-2 rounded-xl bg-zinc-900 border border-sky-500/45 text-xs font-mono font-bold text-sky-200 focus:outline-none focus:border-sky-400"
+              />
+
+              <div className="grid grid-cols-2 gap-1.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setTagBindMode('tag_only')}
+                  className={`py-1.5 px-2 rounded-lg border text-[10px] font-extrabold cursor-pointer ${
+                    tagBindMode === 'tag_only'
+                      ? 'border-sky-400 bg-sky-950/60 text-sky-200'
+                      : 'border-zinc-800 bg-zinc-900 text-zinc-400'
+                  }`}
+                >
+                  Ник = @username
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTagBindMode('name_and_tag')}
+                  className={`py-1.5 px-2 rounded-lg border text-[10px] font-extrabold cursor-pointer ${
+                    tagBindMode === 'name_and_tag'
+                      ? 'border-amber-400 bg-amber-950/60 text-amber-200'
+                      : 'border-zinc-800 bg-zinc-900 text-zinc-400'
+                  }`}
+                >
+                  Имя (@username)
+                </button>
+              </div>
+            </div>
+
+            {window.Telegram?.WebApp?.initDataUnsafe?.user?.username && (
+              <button
+                type="button"
+                onClick={() => {
+                  const tgU = window.Telegram?.WebApp?.initDataUnsafe?.user?.username;
+                  if (tgU) setTagBindInput(`@${tgU}`);
+                }}
+                className="w-full py-1.5 px-3 rounded-xl border border-emerald-500/40 bg-emerald-950/40 text-emerald-300 text-[11px] font-bold cursor-pointer"
+              >
+                ⚡ Взять автоматически из Telegram (@
+                {window.Telegram.WebApp.initDataUnsafe.user.username})
+              </button>
+            )}
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  soundEngine.play('win');
+                  const bound = bindTelegramTagToHeroName(
+                    tagBindInput || hero.name,
+                    tagBindMode,
+                    hero.name
+                  );
+                  setHero((prev) => ({
+                    ...prev,
+                    name: bound.finalName,
+                    telegramTag: bound.telegramTag,
+                  }));
+                  setOriginName(bound.finalName);
+                  setShowTagBindModal(false);
+                  showToast(
+                    `✅ Ник персонажа привязан к тегу: ${bound.finalName}!`,
+                    'success'
+                  );
+                }}
+                className="py-2.5 px-3 rounded-xl bg-gradient-to-r from-sky-500 to-cyan-400 text-zinc-950 font-black text-xs uppercase cursor-pointer"
+              >
+                🔗 Привязать
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowTagBindModal(false)}
+                className="py-2.5 px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-bold text-xs cursor-pointer"
+              >
+                Отмена
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Cloud Save, Cross-Device Transfer PIN & JSON Backup Modal */}
       <CloudSaveModal
@@ -10565,20 +10519,30 @@ export default function App() {
         }}
       />
 
-      {/* Multi-Method Payment Gateway Modal (Telegram Stars XTR / SBP QR / Card) */}
+      {/* Multi-Method Payment Gateway Modal (Real Telegram Stars XTR / SBP QR / Card) */}
       <PaymentGatewayModal
         isOpen={showPaymentGatewayModal}
         onClose={() => setShowPaymentGatewayModal(false)}
+        playerId={hero.id}
+        playerName={hero.name}
         onSuccessCreditGems={(totalGems, packTitle, receiptId) => {
           setHero((prev) => ({
             ...prev,
             gems: prev.gems + totalGems,
           }));
           showToast(
-            `💎 +${totalGems} Алмазов зачислено (${packTitle} · ${receiptId})!`,
+            `💎 +${totalGems} Алмазов зачислено по чеку (${packTitle} · ${receiptId})!`,
             'success'
           );
         }}
+      />
+
+      {/* Ad Promo Banner & Referral Link Generator + 98% Release Readiness Analytics Modal */}
+      <AdPromoAndAnalyticsModal
+        isOpen={showAdPromoModal}
+        onClose={() => setShowAdPromoModal(false)}
+        playerId={hero.id}
+        playerName={hero.name}
       />
     </div>
   );

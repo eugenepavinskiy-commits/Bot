@@ -121,6 +121,31 @@
   animation: bossBreathe 3.4s ease-in-out infinite;
 }
 
+@keyframes torchEmberPulse {
+  0%, 100% {
+    box-shadow:
+      0 0 0 1px rgba(10, 10, 12, 0.95),
+      inset 0 0 18px rgba(251, 191, 36, 0.12),
+      0 10px 30px rgba(0, 0, 0, 0.85);
+    border-color: rgba(217, 167, 74, 0.44);
+  }
+  50% {
+    box-shadow:
+      0 0 0 1px rgba(10, 10, 12, 0.95),
+      inset 0 0 24px rgba(245, 158, 11, 0.22),
+      0 12px 34px rgba(0, 0, 0, 0.88);
+    border-color: rgba(251, 191, 36, 0.68);
+  }
+}
+
+.aaa-gilded-frame {
+  animation: torchEmberPulse 4.6s ease-in-out infinite;
+}
+
+.perf-lite .aaa-gilded-frame {
+  animation: none !important;
+}
+
 @keyframes shakeHard {
   0%, 100% { transform: translate3d(0, 0, 0); }
   20% { transform: translate3d(-7px, 3px, 0); }

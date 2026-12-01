@@ -87,27 +87,42 @@ export function getRealPlayerIdentity(): {
   telegramId: number | null;
   name: string;
   username: string;
+  telegramTag: string;
   isTelegramNative: boolean;
 } {
   if (typeof window !== 'undefined') {
+    const savedBoundTag = localStorage.getItem('arena_bound_tg_tag_v1') || '';
+    const savedCustomName = localStorage.getItem('arena_real_player_name_v2') || '';
     const tgUser = window.Telegram?.WebApp?.initDataUnsafe?.user;
+
     if (tgUser && tgUser.id) {
+      const rawUsername = tgUser.username?.trim() || savedBoundTag.replace(/^@/, '').trim();
+      const telegramTag = rawUsername ? `@${rawUsername}` : '';
+      const firstName = tgUser.first_name?.trim() || '';
+      // Automatically bind Telegram @username tag to character nickname
       const displayName =
-        tgUser.first_name?.trim() ||
-        tgUser.username?.trim() ||
-        `Гладиатор #${String(tgUser.id).slice(-4)}`;
+        savedCustomName && !savedCustomName.startsWith('Гладиатор')
+          ? savedCustomName
+          : telegramTag && firstName
+          ? `${firstName} (${telegramTag})`
+          : telegramTag || firstName || `Гладиатор #${String(tgUser.id).slice(-4)}`;
+
       return {
         id: `tg_${tgUser.id}`,
         telegramId: tgUser.id,
         name: displayName,
-        username: tgUser.username || '',
+        username: rawUsername,
+        telegramTag,
         isTelegramNative: true,
       };
     }
 
     try {
       let webId = localStorage.getItem('arena_real_player_uid_v2');
-      let webName = localStorage.getItem('arena_real_player_name_v2');
+      let webName = savedCustomName;
+      const cleanTag = savedBoundTag.replace(/^@/, '').trim();
+      const telegramTag = cleanTag ? `@${cleanTag}` : '';
+
       if (!webId || webId === 'local_gladiator_1') {
         const randSuffix = Math.random().toString(36).substring(2, 8).toUpperCase();
         webId = `player_${Date.now().toString(36)}_${randSuffix}`;
@@ -115,14 +130,15 @@ export function getRealPlayerIdentity(): {
       }
       if (!webName) {
         const shortTag = webId.slice(-4).toUpperCase();
-        webName = `Гладиатор #${shortTag}`;
+        webName = telegramTag || `Гладиатор #${shortTag}`;
         localStorage.setItem('arena_real_player_name_v2', webName);
       }
       return {
         id: webId,
         telegramId: null,
         name: webName,
-        username: '',
+        username: cleanTag,
+        telegramTag,
         isTelegramNative: false,
       };
     } catch {
@@ -135,8 +151,38 @@ export function getRealPlayerIdentity(): {
     telegramId: null,
     name: 'Гладиатор',
     username: '',
+    telegramTag: '',
     isTelegramNative: false,
   };
+}
+
+export function bindTelegramTagToHeroName(
+  rawTagOrUsername: string,
+  customDisplayMode: 'tag_only' | 'name_and_tag' = 'tag_only',
+  baseName?: string
+): { finalName: string; telegramTag: string } {
+  const tgUser = typeof window !== 'undefined' ? window.Telegram?.WebApp?.initDataUnsafe?.user : undefined;
+  const cleaned = rawTagOrUsername.trim().replace(/^https?:\/\/t\.me\//i, '').replace(/^@/, '').trim();
+  const autoTgUsername = tgUser?.username?.trim() || '';
+  const effectiveUsername = cleaned || autoTgUsername;
+  const telegramTag = effectiveUsername ? `@${effectiveUsername}` : '';
+
+  const firstName = baseName?.replace(/\s*\(@[^)]+\)\s*$/, '').trim() || tgUser?.first_name?.trim() || '';
+  let finalName = telegramTag || firstName || 'Гладиатор';
+  if (customDisplayMode === 'name_and_tag' && firstName && telegramTag && firstName !== telegramTag) {
+    finalName = `${firstName} (${telegramTag})`;
+  }
+
+  try {
+    if (telegramTag) {
+      localStorage.setItem('arena_bound_tg_tag_v1', telegramTag);
+    }
+    localStorage.setItem('arena_real_player_name_v2', finalName);
+  } catch {
+    // ignore
+  }
+
+  return { finalName, telegramTag };
 }
 
 function setCloudItemAsync(

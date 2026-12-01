@@ -9,9 +9,10 @@ export type SfxId =
   | 'coins'
   | 'forge'
   | 'win'
-  | 'death';
+  | 'death'
+  | 'levelup';
 
-export type BgmTrack = 'camp' | 'battle';
+export type BgmTrack = 'camp' | 'battle' | 'boss';
 
 // Musical frequencies (Hz) in D Minor / D Phrygian Dark-Fantasy Scale
 const CAMP_ARPEGGIO = [
@@ -57,6 +58,33 @@ const BATTLE_OSTINATO = [
   174.61, // F3
   155.56, // Eb3
   164.81, // E3
+];
+
+// Epic Boss Raid & Colosseum Phrygian Dominant Brass/Choir Theme
+const BOSS_CHOIR_LEAD = [
+  293.66, // D4
+  311.13, // Eb4
+  369.99, // F#4
+  440.0,  // A4
+  466.16, // Bb4
+  440.0,  // A4
+  369.99, // F#4
+  311.13, // Eb4
+  293.66, // D4
+  440.0,  // A4
+  587.33, // D5
+  523.25, // C5
+  466.16, // Bb4
+  440.0,  // A4
+  369.99, // F#4
+  329.63, // E4
+];
+
+const BOSS_PEDAL = [
+  73.42, // D2
+  77.78, // Eb2
+  65.41, // C2
+  69.3,  // C#2
 ];
 
 class SoundEngine {
@@ -196,6 +224,12 @@ class SoundEngine {
         this.droneOsc2.frequency.setTargetAtTime(110.0, now, 0.35); // A2
         this.droneFilter.frequency.setTargetAtTime(210, now, 0.4);
         this.droneGain.gain.setTargetAtTime(0.028, now, 0.4);
+      } else if (track === 'boss') {
+        // Deep cathedral organ & choir fifths for Boss Raids & Colosseum
+        this.droneOsc1.frequency.setTargetAtTime(73.42, now, 0.18); // D2
+        this.droneOsc2.frequency.setTargetAtTime(220.0, now, 0.18); // A3 fifth
+        this.droneFilter.frequency.setTargetAtTime(420, now, 0.22);
+        this.droneGain.gain.setTargetAtTime(0.044, now, 0.22);
       } else {
         // Intense, darker resonant combat tension pad
         this.droneOsc1.frequency.setTargetAtTime(73.42, now, 0.2); // D2
@@ -229,8 +263,9 @@ class SoundEngine {
       window.clearInterval(this.bgmTimer);
       this.bgmTimer = null;
     }
-    // Camp: relaxed 560ms medieval lute steps; Battle: driving 210ms war-drum & ostinato steps
-    const intervalMs = this.currentTrack === 'camp' ? 560 : 210;
+    // Camp: relaxed 540ms medieval lute/harp; Battle: 210ms war-drum ostinato; Boss: 175ms epic cathedral surge
+    const intervalMs =
+      this.currentTrack === 'camp' ? 540 : this.currentTrack === 'boss' ? 175 : 210;
     this.bgmTimer = window.setInterval(() => {
       this.tickBgmStep();
     }, intervalMs);
@@ -288,6 +323,82 @@ class SoundEngine {
 
           bass.start(now);
           bass.stop(now + 1.85);
+        }
+
+        // 3. Ethereal high harp harmonic shimmer every 8 steps
+        if (step % 8 === 4) {
+          const chime = ctx.createOscillator();
+          const chimeGain = ctx.createGain();
+          chime.type = 'sine';
+          chime.frequency.setValueAtTime(noteFreq * 2, now);
+          chimeGain.gain.setValueAtTime(0.001, now);
+          chimeGain.gain.linearRampToValueAtTime(0.015, now + 0.04);
+          chimeGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.9);
+          chime.connect(chimeGain);
+          chimeGain.connect(ctx.destination);
+          chime.start(now);
+          chime.stop(now + 0.95);
+        }
+      } else if (this.currentTrack === 'boss') {
+        // BOSS & COLOSSEUM TRACK: Dark Cathedral Organ/Brass Choir + Double War-Drums
+        const choirFreq = BOSS_CHOIR_LEAD[step % BOSS_CHOIR_LEAD.length];
+        const isDownbeat = step % 4 === 0;
+        const isSyncopated = step % 4 === 2 || step % 8 === 7;
+
+        const brass = ctx.createOscillator();
+        const subFifth = ctx.createOscillator();
+        const filter = ctx.createBiquadFilter();
+        const gain = ctx.createGain();
+
+        brass.type = 'sawtooth';
+        subFifth.type = 'triangle';
+        brass.frequency.setValueAtTime(choirFreq, now);
+        subFifth.frequency.setValueAtTime(choirFreq * 0.5, now);
+
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(isDownbeat ? 1250 : 780, now);
+        filter.frequency.exponentialRampToValueAtTime(240, now + 0.16);
+
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(isDownbeat ? 0.048 : 0.028, now + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.17);
+
+        brass.connect(filter);
+        subFifth.connect(filter);
+        filter.connect(gain);
+        gain.connect(ctx.destination);
+
+        brass.start(now);
+        subFifth.start(now);
+        brass.stop(now + 0.18);
+        subFifth.stop(now + 0.18);
+
+        if (isDownbeat) {
+          const pedalFreq = BOSS_PEDAL[Math.floor(step / 4) % BOSS_PEDAL.length];
+          const pedal = ctx.createOscillator();
+          const pedalGain = ctx.createGain();
+          pedal.type = 'sawtooth';
+          pedal.frequency.setValueAtTime(pedalFreq, now);
+          pedalGain.gain.setValueAtTime(0.036, now);
+          pedalGain.gain.exponentialRampToValueAtTime(0.001, now + 0.55);
+          pedal.connect(pedalGain);
+          pedalGain.connect(ctx.destination);
+          pedal.start(now);
+          pedal.stop(now + 0.58);
+        }
+
+        if (isDownbeat || isSyncopated) {
+          const drum = ctx.createOscillator();
+          const drumGain = ctx.createGain();
+          drum.type = 'sine';
+          drum.frequency.setValueAtTime(isDownbeat ? 128 : 94, now);
+          drum.frequency.exponentialRampToValueAtTime(32, now + 0.15);
+          drumGain.gain.setValueAtTime(isDownbeat ? 0.095 : 0.06, now);
+          drumGain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+          drum.connect(drumGain);
+          drumGain.connect(ctx.destination);
+          drum.start(now);
+          drum.stop(now + 0.17);
         }
       } else {
         // BATTLE TRACK: Driving Dark-Fantasy Combat Ostinato + War Drum
@@ -496,6 +607,21 @@ class SoundEngine {
             gain.connect(ctx.destination);
             osc.start(now + i * 0.14);
             osc.stop(now + i * 0.14 + 0.3);
+          });
+          break;
+        }
+        case 'levelup': {
+          [293.66, 369.99, 440.0, 587.33, 880.0].forEach((freq, i) => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'triangle';
+            osc.frequency.setValueAtTime(freq, now + i * 0.075);
+            gain.gain.setValueAtTime(0.22, now + i * 0.075);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.075 + 0.38);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(now + i * 0.075);
+            osc.stop(now + i * 0.075 + 0.4);
           });
           break;
         }
